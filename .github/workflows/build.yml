@@ -1,0 +1,75 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    name: Windows ${{ matrix.arch }}
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            target: x86_64-pc-windows-msvc
+          - arch: x86
+            target: i686-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add ${{ matrix.target }}
+          rustup component add clippy
+      - name: Clippy
+        run: cargo clippy --release --all-targets --target ${{ matrix.target }} -- -D warnings
+      - name: Test
+        run: cargo test --release --target ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: Rename binary
+        shell: bash
+        run: cp target/${{ matrix.target }}/release/yearview.exe yearview-windows-${{ matrix.arch }}.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: yearview-windows-${{ matrix.arch }}
+          path: yearview-windows-${{ matrix.arch }}.exe
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes || true
+          gh release upload "$GITHUB_REF_NAME" yearview-windows-${{ matrix.arch }}.exe --clobber
+
+  linux:
+    name: Linux (logic + Win32 test doubles)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add clippy rustfmt
+      - name: Format
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --all-targets --features win32-check -- -D warnings
+      - name: Test
+        run: cargo test --features win32-check
+      - name: Snapshots
+        run: cargo run --release --example snapshot -- snapshots
+      - uses: actions/upload-artifact@v4
+        with:
+          name: snapshots
+          path: snapshots/*.ppm

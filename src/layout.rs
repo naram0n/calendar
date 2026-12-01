@@ -1,0 +1,212 @@
+//! Screen geometry, taken from the 3840 x 2160 mockup artboard.
+//!
+//! One uniform scale `s` maps design units to pixels, so text and icons
+//! never stretch. Header items on the left keep to the left edge, items on
+//! the right keep to the right edge, and the grid fills the space between.
+
+use crate::canvas::Rect;
+
+pub const DESIGN_W: f32 = 3840.0;
+pub const DESIGN_H: f32 = 2160.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IconKind {
+    Home,
+    Star,
+    Refresh,
+}
+
+pub const BUTTON_LABELS: [&str; 3] = ["Notifications", "Themes", "Settings"];
+
+#[derive(Clone, Copy, Debug)]
+pub struct Layout {
+    pub w: f32,
+    pub h: f32,
+    pub s: f32,
+}
+
+impl Layout {
+    pub fn new(w: usize, h: usize) -> Layout {
+        let (w, h) = (w as f32, h as f32);
+        let s = (w / DESIGN_W).min(h / DESIGN_H).max(0.01);
+        Layout { w, h, s }
+    }
+
+    /// Design length to pixels.
+    pub fn d(&self, v: f32) -> f32 {
+        v * self.s
+    }
+    /// Left-anchored x.
+    pub fn lx(&self, x: f32) -> f32 {
+        x * self.s
+    }
+    /// Right-anchored x.
+    pub fn rx(&self, x: f32) -> f32 {
+        self.w - (DESIGN_W - x) * self.s
+    }
+    /// Top-anchored y.
+    pub fn y(&self, y: f32) -> f32 {
+        y * self.s
+    }
+    /// Bottom-anchored y.
+    pub fn by(&self, y: f32) -> f32 {
+        self.h - (DESIGN_H - y) * self.s
+    }
+
+    /// Width of the thin outline used across the UI (2 design units).
+    pub fn line(&self) -> f32 {
+        (2.0 * self.s).round().max(1.0)
+    }
+
+    pub fn toolbar(&self) -> Rect {
+        Rect::new(self.lx(1298.629), self.y(263.688), self.w, self.y(578.02))
+    }
+
+    pub fn chevron_hit(&self) -> Rect {
+        Rect::new(self.lx(50.0), self.y(280.0), self.lx(185.0), self.y(412.0))
+    }
+
+    pub fn year_origin(&self) -> (f32, f32) {
+        (self.lx(255.747), self.y(409.455))
+    }
+    pub fn year_size(&self) -> f32 {
+        self.d(230.0)
+    }
+    pub fn counter_baseline(&self) -> f32 {
+        self.y(391.942)
+    }
+    pub fn counter_size(&self) -> f32 {
+        self.d(130.0)
+    }
+    pub fn counter_gap(&self) -> f32 {
+        self.d(93.434)
+    }
+
+    /// Visual bounds of a header icon.
+    pub fn icon_rect(&self, icon: IconKind) -> Rect {
+        let (x0, y0, x1, y1) = icon_design_bounds(icon);
+        Rect::new(self.rx(x0), self.y(y0), self.rx(x1), self.y(y1))
+    }
+
+    /// Click area of a header icon.
+    pub fn icon_hit(&self, icon: IconKind) -> Rect {
+        let r = self.icon_rect(icon);
+        let size = self.d(130.0);
+        Rect::xywh(r.cx() - size / 2.0, r.cy() - size / 2.0, size, size)
+    }
+
+    /// Pill button `i` (0 = Notifications, 1 = Themes, 2 = Settings).
+    pub fn button(&self, i: usize) -> Rect {
+        let x0 = [2271.602, 2756.468, 3241.335][i.min(2)];
+        Rect::new(
+            self.rx(x0),
+            self.y(322.849),
+            self.rx(x0 + 432.025),
+            self.y(413.299),
+        )
+    }
+
+    pub fn button_text_size(&self) -> f32 {
+        self.d(60.0)
+    }
+
+    /// Main content area (the year grid outline in the mockup).
+    pub fn grid(&self) -> Rect {
+        Rect::new(
+            self.lx(250.829),
+            self.y(601.418),
+            self.rx(3673.36),
+            self.by(2035.018),
+        )
+    }
+
+    pub fn month_label_x(&self) -> f32 {
+        self.lx(163.44)
+    }
+
+    /// Pixel-snapped column (32 values) and row (13 values) boundaries.
+    pub fn grid_lines(&self) -> ([f32; 32], [f32; 13]) {
+        let g = self.grid();
+        let mut xs = [0.0; 32];
+        let mut ys = [0.0; 13];
+        for (i, x) in xs.iter_mut().enumerate() {
+            *x = (g.x0 + g.w() * i as f32 / 31.0).round();
+        }
+        for (i, y) in ys.iter_mut().enumerate() {
+            *y = (g.y0 + g.h() * i as f32 / 12.0).round();
+        }
+        (xs, ys)
+    }
+
+    /// (month index 0..12, day index 0..31) under a point.
+    pub fn cell_at(&self, x: f32, y: f32) -> Option<(usize, usize)> {
+        let (xs, ys) = self.grid_lines();
+        if x < xs[0] || x >= xs[31] || y < ys[0] || y >= ys[12] {
+            return None;
+        }
+        let col = xs.windows(2).position(|w| x >= w[0] && x < w[1])?;
+        let row = ys.windows(2).position(|w| y >= w[0] && y < w[1])?;
+        Some((row, col))
+    }
+}
+
+/// Icon bounds in design units, from the mockup.
+pub fn icon_design_bounds(icon: IconKind) -> (f32, f32, f32, f32) {
+    match icon {
+        IconKind::Home => (1604.667, 333.2, 1686.084, 404.349),
+        IconKind::Star => (1822.497, 317.636, 1913.672, 404.349),
+        IconKind::Refresh => (2023.263, 313.021, 2133.873, 420.854),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mockup_scale_is_identity_at_4k() {
+        let l = Layout::new(3840, 2160);
+        assert_eq!(l.s, 1.0);
+        let g = l.grid();
+        assert!((g.x0 - 250.829).abs() < 1e-3 && (g.y1 - 2035.018).abs() < 1e-3);
+        let (xs, ys) = l.grid_lines();
+        // Mockup column width is 110.404 units.
+        assert!((xs[1] - xs[0] - 110.0).abs() <= 1.0);
+        assert!((ys[1] - ys[0] - 119.0).abs() <= 1.0);
+    }
+
+    #[test]
+    fn wide_and_tall_windows() {
+        let wide = Layout::new(3000, 1000);
+        assert!((wide.s - 1000.0 / 2160.0).abs() < 1e-6);
+        // Right-anchored items stay inside the window and do not overlap
+        // left-anchored ones.
+        assert!(wide.button(2).x1 <= 3000.0);
+        assert!(wide.icon_rect(IconKind::Home).x0 > wide.lx(1708.0));
+        let tall = Layout::new(1000, 1500);
+        assert!((tall.s - 1000.0 / 3840.0).abs() < 1e-6);
+        let g = tall.grid();
+        assert!(g.h() > g.w() * 0.4, "grid fills the extra height");
+        assert!((tall.button(0).x0 - tall.lx(2271.602)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn cell_hit_test() {
+        let l = Layout::new(1920, 1080);
+        let (xs, ys) = l.grid_lines();
+        assert_eq!(l.cell_at(xs[0] + 1.0, ys[0] + 1.0), Some((0, 0)));
+        assert_eq!(l.cell_at(xs[31] - 1.0, ys[12] - 1.0), Some((11, 30)));
+        assert_eq!(l.cell_at(xs[31], ys[0] + 1.0), None);
+        assert_eq!(l.cell_at(xs[0] - 1.0, ys[0] + 1.0), None);
+        // Every cell is at least 2 px in a tiny window and hit-tests back.
+        let t = Layout::new(200, 120);
+        let (xs, ys) = t.grid_lines();
+        for r in 0..12 {
+            for c in 0..31 {
+                if xs[c + 1] > xs[c] && ys[r + 1] > ys[r] {
+                    assert_eq!(t.cell_at(xs[c], ys[r]), Some((r, c)));
+                }
+            }
+        }
+    }
+}

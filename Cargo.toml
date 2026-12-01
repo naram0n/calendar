@@ -1,0 +1,29 @@
+[package]
+name = "yearview"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.77"
+license = "CC0-1.0"
+repository = "https://github.com/naram0n/calendar"
+description = "A fast year-view and day-view calendar for Windows, with no runtime dependencies."
+readme = "README.md"
+keywords = ["calendar", "windows", "planner", "year-view"]
+categories = ["gui"]
+
+# No external crates. The app uses only the Rust standard library and the
+# Win32 API (user32, gdi32, kernel32), so the build has no supply chain.
+[dependencies]
+
+[features]
+# Type-check the Win32 backend on a non-Windows host (`cargo check` only).
+win32-check = []
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev]
+opt-level = 1
