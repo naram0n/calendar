@@ -24,6 +24,7 @@ pub enum Key {
     PageUp,
     PageDown,
     Tab,
+    F5,
     /// A letter or digit key (upper case), used with Ctrl for shortcuts.
     Char(char),
 }
@@ -74,6 +75,11 @@ pub enum Input {
     Tick {
         today: Date,
         minute: u16,
+        ms: u64,
+    },
+    /// Animation frame (sent about 60 times a second while
+    /// `App::wants_frames` is true).
+    Frame {
         ms: u64,
     },
 }
@@ -133,6 +139,7 @@ pub fn vk_to_key(vk: usize) -> Option<Key> {
         0x27 => Key::Right,
         0x28 => Key::Down,
         0x2E => Key::Delete,
+        0x74 => Key::F5,
         0x30..=0x39 | 0x41..=0x5A => Key::Char(vk as u8 as char),
         _ => return None,
     })

@@ -1,6 +1,6 @@
 //! Single-line text editing state.
 
-use crate::store::MAX_TITLE_CHARS;
+use crate::store::MAX_TEXT_CHARS as MAX_TITLE_CHARS;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TextEdit {

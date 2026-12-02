@@ -269,6 +269,57 @@ impl Canvas {
         self.fill_path(&p, color);
     }
 
+    /// Dashed rounded-rectangle outline (the "add new" buttons).
+    pub fn stroke_dashed_round_rect(
+        &mut self,
+        r: Rect,
+        radius: f32,
+        width: f32,
+        dash: f32,
+        gap: f32,
+        color: Color,
+    ) {
+        let mut outline = Path::new();
+        outline.round_rect(r.x0, r.y0, r.x1, r.y1, radius, false);
+        let Some(pts) = outline.contours().next().map(|c| c.to_vec()) else {
+            return;
+        };
+        let dash = dash.max(1.0);
+        let gap = gap.max(1.0);
+        let mut out = Path::new();
+        let n = pts.len();
+        let mut on = true;
+        let mut left = dash;
+        let mut cur: Vec<crate::raster::Pt> = vec![pts[0]];
+        for i in 0..n {
+            let a = pts[i];
+            let b = pts[(i + 1) % n];
+            let len = ((b.x - a.x).powi(2) + (b.y - a.y).powi(2)).sqrt();
+            let mut t0 = 0.0;
+            while len > 0.0 && (len - t0) > left {
+                t0 += left;
+                let p =
+                    crate::raster::pt(a.x + (b.x - a.x) * t0 / len, a.y + (b.y - a.y) * t0 / len);
+                if on {
+                    cur.push(p);
+                    out.stroke_polyline(&cur, false, width);
+                }
+                cur.clear();
+                cur.push(p);
+                on = !on;
+                left = if on { dash } else { gap };
+            }
+            left -= len - t0;
+            if on {
+                cur.push(b);
+            }
+        }
+        if on && cur.len() > 1 {
+            out.stroke_polyline(&cur, false, width);
+        }
+        self.fill_path(&out, color);
+    }
+
     pub fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, color: Color) {
         let mut p = Path::new();
         p.circle(cx, cy, r);

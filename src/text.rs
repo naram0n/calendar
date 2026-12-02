@@ -60,6 +60,47 @@ impl OutlineSink for PathSink<'_> {
     }
 }
 
+struct RotSink<'a> {
+    path: &'a mut Path,
+    sc: f32,
+    pen: f32,
+    x: f32,
+    y: f32,
+    sin: f32,
+    cos: f32,
+}
+
+impl RotSink<'_> {
+    fn map(&self, fx: f32, fy: f32) -> (f32, f32) {
+        let lx = self.pen + fx * self.sc;
+        let ly = -fy * self.sc;
+        (
+            self.x + lx * self.cos - ly * self.sin,
+            self.y + lx * self.sin + ly * self.cos,
+        )
+    }
+}
+
+impl OutlineSink for RotSink<'_> {
+    fn move_to(&mut self, x: f32, y: f32) {
+        let (a, b) = self.map(x, y);
+        self.path.move_to(a, b);
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        let (a, b) = self.map(x, y);
+        self.path.line_to(a, b);
+    }
+    fn cubic_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        let (a1, b1) = self.map(x1, y1);
+        let (a2, b2) = self.map(x2, y2);
+        let (a, b) = self.map(x, y);
+        self.path.cubic_to(a1, b1, a2, b2, a, b);
+    }
+    fn close(&mut self) {
+        self.path.close();
+    }
+}
+
 impl Text {
     pub fn new(font: Font) -> Text {
         Text {
@@ -249,6 +290,76 @@ impl Text {
         x
     }
 
+    /// Draws `s` rotated by `angle` radians about (x, baseline). Uses the
+    /// outlines directly (no cache): for a few short labels only.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_rotated(
+        &mut self,
+        c: &mut Canvas,
+        s: &str,
+        x: f32,
+        baseline: f32,
+        size: f32,
+        angle: f32,
+        color: Color,
+    ) {
+        if !(size.is_finite() && x.is_finite() && baseline.is_finite() && angle.is_finite())
+            || size < 1.0
+        {
+            return;
+        }
+        let sc = self.scale(size.min(2000.0));
+        let (sin, cos) = angle.sin_cos();
+        let mut path = Path::new();
+        let mut pen = 0.0;
+        for ch in s.chars() {
+            let gid = self.font.glyph_or_notdef(ch);
+            let mut sink = RotSink {
+                path: &mut path,
+                sc,
+                pen,
+                x,
+                y: baseline,
+                sin,
+                cos,
+            };
+            let _ = self.font.outline(gid, &mut sink);
+            path.close();
+            pen += self.font.advance(gid) * sc;
+        }
+        c.fill_path(&path, color);
+    }
+
+    /// Splits `s` into lines no wider than `max_w` (words longer than a
+    /// line are cut).
+    pub fn wrap(&self, s: &str, size: f32, max_w: f32) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut cur = String::new();
+        for word in s.split_whitespace() {
+            let candidate = if cur.is_empty() {
+                word.to_string()
+            } else {
+                format!("{cur} {word}")
+            };
+            if self.width(&candidate, size) <= max_w {
+                cur = candidate;
+                continue;
+            }
+            if !cur.is_empty() {
+                lines.push(std::mem::take(&mut cur));
+            }
+            if self.width(word, size) <= max_w {
+                cur = word.to_string();
+            } else {
+                lines.push(self.ellipsize(word, size, max_w));
+            }
+        }
+        if !cur.is_empty() {
+            lines.push(cur);
+        }
+        lines
+    }
+
     /// Draws `s` centered in `r` (capital letters centered vertically).
     pub fn draw_centered(&mut self, c: &mut Canvas, s: &str, r: Rect, size: f32, color: Color) {
         let baseline = r.cy() + self.cap(size) / 2.0;
@@ -312,5 +423,25 @@ mod tests {
         t.draw(&mut c, "Hello", 1e9, 1e9, 30.0, rgb(0));
         t.draw(&mut c, "Hello", 0.0, 10.0, f32::NAN, rgb(0));
         t.draw(&mut c, "\u{1F600}<>$", 0.0, 50.0, 30.0, rgb(0));
+        // Rotated text draws ink near its origin.
+        let mut r = Canvas::new(200, 100);
+        r.clear(rgb(0xFFFFFF));
+        t.draw_rotated(&mut r, "16", 50.0, 60.0, 40.0, -0.1, rgb(0));
+        assert!(r.px.iter().any(|&p| p != 0xFFFFFF));
+        t.draw_rotated(&mut r, "16", f32::NAN, 60.0, 40.0, -0.1, rgb(0));
+    }
+
+    #[test]
+    fn wraps_words() {
+        let t = text();
+        let lines = t.wrap("10005 Wall Street New York, NY", 20.0, 120.0);
+        assert!(lines.len() >= 2);
+        for l in &lines {
+            assert!(t.width(l, 20.0) <= 120.0);
+        }
+        assert!(t.wrap("", 20.0, 100.0).is_empty());
+        let long = t.wrap("Supercalifragilisticexpialidocious", 20.0, 60.0);
+        assert_eq!(long.len(), 1);
+        assert!(long[0].ends_with("..."));
     }
 }

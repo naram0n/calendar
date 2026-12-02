@@ -1,6 +1,6 @@
-//! Win32 backend: one window, one software framebuffer.
+//! Win32 backend: one window, one software framebuffer, one tray icon.
 //!
-//! Raw FFI to user32, gdi32 and kernel32 (no crates). The window procedure
+//! Raw FFI to user32, gdi32, kernel32 and shell32 (no crates). The window procedure
 //! turns messages into [`Input`] events, the [`App`] updates its state, and
 //! `WM_PAINT` copies the app's pixel buffer to the window with
 //! `StretchDIBits` (1:1, top-down 32-bit DIB). Win32 calls that can send messages back to the
@@ -153,6 +153,26 @@ struct TRACKMOUSEEVENT {
     dwHoverTime: DWORD,
 }
 
+/// Tray icon data (Windows Vista and later layout).
+#[repr(C)]
+struct NOTIFYICONDATAW {
+    cbSize: DWORD,
+    hWnd: HWND,
+    uID: UINT,
+    uFlags: UINT,
+    uCallbackMessage: UINT,
+    hIcon: HICON,
+    szTip: [u16; 128],
+    dwState: DWORD,
+    dwStateMask: DWORD,
+    szInfo: [u16; 256],
+    uTimeout: UINT,
+    szInfoTitle: [u16; 64],
+    dwInfoFlags: DWORD,
+    guidItem: [u32; 4],
+    hBalloonIcon: HICON,
+}
+
 // Struct sizes must match the Windows SDK (x64 values).
 #[cfg(target_pointer_width = "64")]
 const _: () = {
@@ -165,6 +185,18 @@ const _: () = {
     assert!(size_of::<MINMAXINFO>() == 40);
     assert!(size_of::<TRACKMOUSEEVENT>() == 24);
     assert!(size_of::<RECT>() == 16);
+    assert!(size_of::<NOTIFYICONDATAW>() == 976);
+};
+
+// The same structs on 32-bit Windows.
+#[cfg(target_pointer_width = "32")]
+const _: () = {
+    assert!(size_of::<WNDCLASSEXW>() == 48);
+    // The SDK's MSG is 28 bytes here; ours keeps `lPrivate`, so it is larger (safe).
+    assert!(size_of::<MSG>() >= 28);
+    assert!(size_of::<PAINTSTRUCT>() == 64);
+    assert!(size_of::<TRACKMOUSEEVENT>() == 16);
+    assert!(size_of::<NOTIFYICONDATAW>() == 956);
 };
 
 // On non-Windows hosts the symbols come from the test doubles below.
@@ -214,6 +246,25 @@ extern "system" {
     fn GetClipboardData(format: UINT) -> HANDLE;
     fn CloseClipboard() -> BOOL;
     fn MessageBoxW(hwnd: HWND, text: *const u16, caption: *const u16, kind: UINT) -> i32;
+    fn KillTimer(hwnd: HWND, id: usize) -> BOOL;
+    fn DestroyWindow(hwnd: HWND) -> BOOL;
+    fn IsIconic(hwnd: HWND) -> BOOL;
+    fn SetForegroundWindow(hwnd: HWND) -> BOOL;
+    fn GetCursorPos(pt: *mut POINT) -> BOOL;
+    fn PostMessageW(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> BOOL;
+    fn RegisterWindowMessageW(name: *const u16) -> UINT;
+    fn CreatePopupMenu() -> HMENU;
+    fn AppendMenuW(menu: HMENU, flags: UINT, id: usize, text: *const u16) -> BOOL;
+    fn TrackPopupMenu(
+        menu: HMENU,
+        flags: UINT,
+        x: i32,
+        y: i32,
+        reserved: i32,
+        hwnd: HWND,
+        rect: *const RECT,
+    ) -> BOOL;
+    fn DestroyMenu(menu: HMENU) -> BOOL;
 }
 
 // On non-Windows hosts the symbols come from the test doubles below.
@@ -237,6 +288,11 @@ extern "system" {
 }
 
 // On non-Windows hosts the symbols come from the test doubles below.
+#[cfg_attr(windows, link(name = "shell32"))]
+extern "system" {
+    fn Shell_NotifyIconW(message: DWORD, data: *mut NOTIFYICONDATAW) -> BOOL;
+}
+
 #[cfg_attr(windows, link(name = "kernel32"))]
 extern "system" {
     fn GetModuleHandleW(name: *const u16) -> HMODULE;
@@ -254,8 +310,19 @@ const CS_DBLCLKS: UINT = 0x0008;
 const WS_OVERLAPPEDWINDOW: DWORD = 0x00CF_0000;
 const CW_USEDEFAULT: i32 = 0x8000_0000_u32 as i32;
 const SW_SHOWDEFAULT: i32 = 10;
+const SW_HIDE: i32 = 0;
+const SW_SHOW: i32 = 5;
+const SW_RESTORE: i32 = 9;
 
+const WM_NULL: UINT = 0x0000;
 const WM_DESTROY: UINT = 0x0002;
+const WM_CLOSE: UINT = 0x0010;
+const WM_CONTEXTMENU: UINT = 0x007B;
+const WM_RBUTTONUP: UINT = 0x0205;
+const WM_APP: UINT = 0x8000;
+/// Mouse messages from the tray icon.
+const WM_TRAY: UINT = WM_APP + 1;
+const NIN_BALLOONUSERCLICK: UINT = 0x0400 + 5;
 const WM_SIZE: UINT = 0x0005;
 const WM_PAINT: UINT = 0x000F;
 const WM_ERASEBKGND: UINT = 0x0014;
@@ -288,6 +355,24 @@ const VK_SHIFT: i32 = 0x10;
 const VK_CONTROL: i32 = 0x11;
 const VK_MENU: i32 = 0x12;
 const TIMER_ID: usize = 1;
+/// Animation frames (about 60 per second, only while an animation runs).
+const FRAME_TIMER: usize = 2;
+const FRAME_MS: UINT = 15;
+const NIM_ADD: DWORD = 0;
+const NIM_MODIFY: DWORD = 1;
+const NIM_DELETE: DWORD = 2;
+const NIF_MESSAGE: UINT = 0x01;
+const NIF_ICON: UINT = 0x02;
+const NIF_TIP: UINT = 0x04;
+const NIF_INFO: UINT = 0x10;
+const NIIF_INFO: DWORD = 0x01;
+const MF_STRING: UINT = 0x0000;
+const MF_SEPARATOR: UINT = 0x0800;
+const TPM_RIGHTBUTTON: UINT = 0x0002;
+const TPM_NONOTIFY: UINT = 0x0080;
+const TPM_RETURNCMD: UINT = 0x0100;
+const CMD_OPEN: usize = 1;
+const CMD_EXIT: usize = 2;
 
 const IDC_ARROW: usize = 32512;
 const IDC_IBEAM: usize = 32513;
@@ -305,6 +390,14 @@ struct Win {
     cursors: [HCURSOR; 5],
     tracking_leave: bool,
     utf16: Utf16Decoder,
+    icon: HICON,
+    /// The tray icon is shown.
+    tray: bool,
+    /// The window is hidden in the tray.
+    hidden: bool,
+    frame_timer: bool,
+    /// "TaskbarCreated": Explorer restarted, so the tray icon must be added again.
+    taskbar_msg: UINT,
 }
 
 thread_local! {
@@ -426,7 +519,9 @@ fn fatal(text: &str) {
 
 /// Sends an input to the app, then does what the response asks.
 unsafe fn dispatch(hwnd: HWND, input: Input, mouse: bool) {
+    let ms = GetTickCount64();
     let Some((resp, cursor)) = with_win(|w| {
+        w.app.set_now_ms(ms);
         let r = w.app.handle(input);
         (r, w.cursors[cursor_index(w.app.cursor())])
     }) else {
@@ -435,6 +530,141 @@ unsafe fn dispatch(hwnd: HWND, input: Input, mouse: bool) {
     apply(hwnd, resp);
     if mouse && !cursor.is_null() {
         SetCursor(cursor);
+    }
+    sync_frames(hwnd);
+    sync_tray(hwnd);
+}
+
+/// Starts the frame timer while an animation runs, and stops it after.
+unsafe fn sync_frames(hwnd: HWND) {
+    let Some((want, running)) = with_win(|w| (w.app.wants_frames(), w.frame_timer)) else {
+        return;
+    };
+    if want && !running {
+        let ok = SetTimer(hwnd, FRAME_TIMER, FRAME_MS, None) != 0;
+        with_win(|w| w.frame_timer = ok);
+    } else if !want && running {
+        KillTimer(hwnd, FRAME_TIMER);
+        with_win(|w| w.frame_timer = false);
+    }
+}
+
+/// Copies `s` into a fixed UTF-16 buffer, cut to fit, NUL-terminated.
+fn copy_wide(dst: &mut [u16], s: &str) {
+    let Some(max) = dst.len().checked_sub(1) else {
+        return;
+    };
+    let mut n = 0;
+    for u in s.encode_utf16() {
+        if n == max {
+            break;
+        }
+        dst[n] = u;
+        n += 1;
+    }
+    // Do not end on half of a surrogate pair.
+    if n > 0 && (0xD800..0xDC00).contains(&dst[n - 1]) {
+        n -= 1;
+    }
+    dst[n] = 0;
+}
+
+unsafe fn tray_data(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
+    let mut d: NOTIFYICONDATAW = zeroed();
+    d.cbSize = size_of::<NOTIFYICONDATAW>() as DWORD;
+    d.hWnd = hwnd;
+    d.uID = 1;
+    d.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    d.uCallbackMessage = WM_TRAY;
+    d.hIcon = icon;
+    copy_wide(&mut d.szTip, "Year View");
+    d
+}
+
+/// Adds or removes the tray icon to match the settings, and shows due
+/// notifications as tray balloons.
+unsafe fn sync_tray(hwnd: HWND) {
+    let Some((wanted, shown, hidden, icon, notes)) = with_win(|w| {
+        (
+            w.app.tray_wanted(),
+            w.tray,
+            w.hidden,
+            w.icon,
+            w.app.take_notifications(),
+        )
+    }) else {
+        return;
+    };
+    let mut tray = shown;
+    if wanted && !shown {
+        let mut d = tray_data(hwnd, icon);
+        tray = Shell_NotifyIconW(NIM_ADD, &mut d) != 0;
+    } else if !wanted && shown {
+        let mut d = tray_data(hwnd, icon);
+        Shell_NotifyIconW(NIM_DELETE, &mut d);
+        tray = false;
+    }
+    with_win(|w| w.tray = tray);
+    if !tray && hidden {
+        // Without a tray icon a hidden window could not come back.
+        show_window(hwnd);
+    }
+    if tray {
+        for (title, body) in notes {
+            let mut d = tray_data(hwnd, icon);
+            d.uFlags = NIF_INFO;
+            d.dwInfoFlags = NIIF_INFO;
+            d.uTimeout = 10_000;
+            copy_wide(&mut d.szInfoTitle, &title);
+            copy_wide(&mut d.szInfo, &body);
+            Shell_NotifyIconW(NIM_MODIFY, &mut d);
+        }
+    }
+}
+
+unsafe fn show_window(hwnd: HWND) {
+    ShowWindow(
+        hwnd,
+        if IsIconic(hwnd) != 0 {
+            SW_RESTORE
+        } else {
+            SW_SHOW
+        },
+    );
+    SetForegroundWindow(hwnd);
+    with_win(|w| w.hidden = false);
+}
+
+unsafe fn tray_menu(hwnd: HWND) {
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return;
+    }
+    let (open, exit) = (wide("Open"), wide("Exit"));
+    AppendMenuW(menu, MF_STRING, CMD_OPEN, open.as_ptr());
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    AppendMenuW(menu, MF_STRING, CMD_EXIT, exit.as_ptr());
+    let mut pt = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut pt);
+    // Without this the menu does not close when the user clicks elsewhere.
+    SetForegroundWindow(hwnd);
+    let cmd = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        null(),
+    );
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+    match cmd as usize {
+        CMD_OPEN => show_window(hwnd),
+        CMD_EXIT => {
+            DestroyWindow(hwnd);
+        }
+        _ => {}
     }
 }
 
@@ -516,6 +746,12 @@ unsafe extern "system" fn wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg >= 0xC000 && with_win(|w| w.taskbar_msg) == Some(msg) {
+        // Explorer restarted: add the tray icon again.
+        with_win(|w| w.tray = false);
+        sync_tray(hwnd);
+        return 0;
+    }
     match msg {
         WM_PAINT => {
             paint(hwnd);
@@ -643,6 +879,37 @@ unsafe extern "system" fn wndproc(
         WM_TIMER => {
             if wparam == TIMER_ID {
                 dispatch(hwnd, tick(), false);
+            } else if wparam == FRAME_TIMER {
+                dispatch(
+                    hwnd,
+                    Input::Frame {
+                        ms: GetTickCount64(),
+                    },
+                    false,
+                );
+            }
+            0
+        }
+        WM_TRAY => {
+            match (lparam & 0xFFFF) as UINT {
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_BALLOONUSERCLICK => show_window(hwnd),
+                WM_RBUTTONUP | WM_CONTEXTMENU => tray_menu(hwnd),
+                _ => {}
+            }
+            0
+        }
+        WM_CLOSE => {
+            let to_tray = with_win(|w| w.app.close_to_tray() && w.tray).unwrap_or(false);
+            if to_tray {
+                // End any drag, then hide in the tray.
+                dispatch(hwnd, Input::CaptureLost, false);
+                if GetCapture() == hwnd {
+                    ReleaseCapture();
+                }
+                ShowWindow(hwnd, SW_HIDE);
+                with_win(|w| w.hidden = true);
+            } else {
+                DestroyWindow(hwnd);
             }
             0
         }
@@ -681,6 +948,12 @@ unsafe extern "system" fn wndproc(
             0
         }
         WM_DESTROY => {
+            if let Some((true, icon)) =
+                with_win(|w| (std::mem::replace(&mut w.tray, false), w.icon))
+            {
+                let mut d = tray_data(hwnd, icon);
+                Shell_NotifyIconW(NIM_DELETE, &mut d);
+            }
             PostQuitMessage(0);
             0
         }
@@ -720,12 +993,20 @@ pub fn run() -> i32 {
 
         let cursors = [IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZENS, IDC_SIZEALL]
             .map(|id| LoadCursorW(null_mut(), id as *const u16));
+        let icon = LoadIconW(null_mut(), IDI_APPLICATION as *const u16);
+        let taskbar = wide("TaskbarCreated");
+        let taskbar_msg = RegisterWindowMessageW(taskbar.as_ptr());
         STATE.with(|s| {
             *s.borrow_mut() = Some(Win {
                 app,
                 cursors,
                 tracking_leave: false,
                 utf16: Utf16Decoder::default(),
+                icon,
+                tray: false,
+                hidden: false,
+                frame_timer: false,
+                taskbar_msg,
             });
         });
 
@@ -737,7 +1018,7 @@ pub fn run() -> i32 {
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: instance,
-            hIcon: LoadIconW(null_mut(), IDI_APPLICATION as *const u16),
+            hIcon: icon,
             hCursor: cursors[0],
             hbrBackground: null_mut(),
             lpszMenuName: null(),
@@ -772,6 +1053,7 @@ pub fn run() -> i32 {
         ShowWindow(hwnd, SW_SHOWDEFAULT);
         UpdateWindow(hwnd);
         SetTimer(hwnd, TIMER_ID, 1000, None);
+        sync_tray(hwnd);
 
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -820,6 +1102,14 @@ mod tests {
         message_boxes: usize,
         clip: Vec<u16>,
         client: (i32, i32),
+        shows: Vec<i32>,
+        tray_adds: usize,
+        tray_deletes: usize,
+        balloons: Vec<(String, String)>,
+        menu_cmd: usize,
+        timers_set: Vec<usize>,
+        timers_killed: Vec<usize>,
+        posted: usize,
     }
 
     thread_local! {
@@ -875,7 +1165,8 @@ mod tests {
         0x1000 as HWND
     }
     #[no_mangle]
-    unsafe extern "system" fn ShowWindow(_h: HWND, _cmd: i32) -> BOOL {
+    unsafe extern "system" fn ShowWindow(_h: HWND, cmd: i32) -> BOOL {
+        m(|s| s.shows.push(cmd));
         1
     }
     #[no_mangle]
@@ -985,8 +1276,96 @@ mod tests {
     }
     #[no_mangle]
     unsafe extern "system" fn SetTimer(_h: HWND, id: usize, ms: UINT, _f: TIMERPROC) -> usize {
-        assert_eq!((id, ms), (TIMER_ID, 1000));
+        assert!(
+            [(TIMER_ID, 1000), (FRAME_TIMER, FRAME_MS)].contains(&(id, ms)),
+            "{id} {ms}"
+        );
+        m(|s| s.timers_set.push(id));
         id
+    }
+    #[no_mangle]
+    unsafe extern "system" fn KillTimer(_h: HWND, id: usize) -> BOOL {
+        m(|s| s.timers_killed.push(id));
+        1
+    }
+    #[no_mangle]
+    unsafe extern "system" fn DestroyWindow(_h: HWND) -> BOOL {
+        // Windows sends WM_DESTROY before DestroyWindow returns.
+        send(WM_DESTROY, 0, 0);
+        1
+    }
+    #[no_mangle]
+    unsafe extern "system" fn IsIconic(_h: HWND) -> BOOL {
+        0
+    }
+    #[no_mangle]
+    unsafe extern "system" fn SetForegroundWindow(_h: HWND) -> BOOL {
+        1
+    }
+    #[no_mangle]
+    unsafe extern "system" fn GetCursorPos(pt: *mut POINT) -> BOOL {
+        *pt = POINT { x: 1800, y: 1000 };
+        1
+    }
+    #[no_mangle]
+    unsafe extern "system" fn PostMessageW(_h: HWND, msg: UINT, _w: WPARAM, _l: LPARAM) -> BOOL {
+        assert_eq!(msg, WM_NULL);
+        m(|s| s.posted += 1);
+        1
+    }
+    #[no_mangle]
+    unsafe extern "system" fn RegisterWindowMessageW(name: *const u16) -> UINT {
+        let s = input::utf16_until_nul(std::slice::from_raw_parts(name, 15));
+        assert_eq!(s, "TaskbarCreated");
+        TASKBAR_MSG
+    }
+    #[no_mangle]
+    unsafe extern "system" fn CreatePopupMenu() -> HMENU {
+        0x4000 as HMENU
+    }
+    #[no_mangle]
+    unsafe extern "system" fn AppendMenuW(_m: HMENU, _f: UINT, _id: usize, _t: *const u16) -> BOOL {
+        1
+    }
+    #[no_mangle]
+    unsafe extern "system" fn TrackPopupMenu(
+        menu: HMENU,
+        flags: UINT,
+        _x: i32,
+        _y: i32,
+        _r: i32,
+        _h: HWND,
+        _rc: *const RECT,
+    ) -> BOOL {
+        assert!(!menu.is_null());
+        assert!(flags & TPM_RETURNCMD != 0);
+        m(|s| s.menu_cmd) as BOOL
+    }
+    #[no_mangle]
+    unsafe extern "system" fn DestroyMenu(_m: HMENU) -> BOOL {
+        1
+    }
+    #[no_mangle]
+    unsafe extern "system" fn Shell_NotifyIconW(message: DWORD, d: *mut NOTIFYICONDATAW) -> BOOL {
+        let d = &*d;
+        assert_eq!(d.cbSize as usize, size_of::<NOTIFYICONDATAW>());
+        assert_eq!(d.uID, 1);
+        match message {
+            NIM_ADD => {
+                assert_eq!(d.uCallbackMessage, WM_TRAY);
+                assert_eq!(input::utf16_until_nul(&d.szTip), "Year View");
+                m(|s| s.tray_adds += 1);
+            }
+            NIM_DELETE => m(|s| s.tray_deletes += 1),
+            NIM_MODIFY => {
+                assert!(d.uFlags & NIF_INFO != 0);
+                let title = input::utf16_until_nul(&d.szInfoTitle);
+                let body = input::utf16_until_nul(&d.szInfo);
+                m(|s| s.balloons.push((title, body)));
+            }
+            _ => panic!("bad tray message {message}"),
+        }
+        1
     }
     #[no_mangle]
     unsafe extern "system" fn ScreenToClient(_h: HWND, pt: *mut POINT) -> BOOL {
@@ -1151,31 +1530,77 @@ mod tests {
         });
     }
 
+    const TASKBAR_MSG: UINT = 0xC0DE;
+
+    #[test]
+    fn copy_wide_cuts_and_terminates() {
+        let mut b = [7u16; 4];
+        copy_wide(&mut b, "abcdef");
+        assert_eq!(b, [97, 98, 99, 0]);
+        // A surrogate pair that does not fit is dropped whole.
+        let mut b = [7u16; 4];
+        copy_wide(&mut b, "ab\u{1F600}");
+        assert_eq!(b[..3], [97, 98, 0]);
+        copy_wide(&mut [], "x");
+    }
+
     #[test]
     fn full_session_through_the_window_procedure() {
+        use crate::app::{Hit, Mode, Panel, View};
+        use crate::layout::IconKind;
+
         let dir = std::env::temp_dir().join(format!("yearview-win32-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("yearview")).unwrap();
+        // One event with a notification at 11:20, the mock's local time.
+        std::fs::write(
+            dir.join("yearview").join("yearview.txt"),
+            "yearview 2\nevent id=5 start=2027-01-04 end=2027-01-04 from=690 to=720 notify=1 at=680 \
+             color=- kind=- loc=Room\\s4 title=Standup\n",
+        )
+        .unwrap();
         std::env::set_var("XDG_DATA_HOME", &dir);
-        m(|s| s.clip = "  there\0garbage".encode_utf16().collect());
+        m(|s| {
+            s.clip = "  there\0garbage".encode_utf16().collect();
+            s.menu_cmd = CMD_EXIT;
+        });
 
-        let chevron = |a: &App| {
-            let r = a.layout().chevron_hit();
-            (r.cx(), r.cy())
+        let icon = |k: IconKind| {
+            move |a: &App| {
+                let r = a.layout().icon_hit(k);
+                (r.cx(), r.cy())
+            }
         };
-        // Year view: hover and click the chevron (next year).
-        at(WM_MOUSEMOVE, 0, chevron);
+        let grid_center = |a: &App| {
+            let g = a.layout().grid();
+            (g.cx(), g.cy())
+        };
+        let screen =
+            |(x, y): (f32, f32)| lp(x as i32 + WINDOW_ORIGIN.0, y as i32 + WINDOW_ORIGIN.1);
+        // Special view, then back home.
+        at(WM_MOUSEMOVE, 0, icon(IconKind::Star));
         msg(WM_SETCURSOR, 0x1000, HTCLIENT as LPARAM);
-        at(WM_LBUTTONDOWN, 1, chevron);
-        at(WM_LBUTTONUP, 0, chevron);
-        msg(WM_PAINT, 0, 0);
-        // Open the day view with Enter.
-        msg(WM_KEYDOWN, 0x0D, 0);
+        at(WM_LBUTTONDOWN, 1, icon(IconKind::Star));
+        at(WM_LBUTTONUP, 0, icon(IconKind::Star));
+        lazy(|a| {
+            assert_eq!(a.mode(), Mode::Special);
+            (WM_PAINT, 0, 0)
+        });
+        at(WM_LBUTTONDOWN, 1, icon(IconKind::Home));
+        at(WM_LBUTTONUP, 0, icon(IconKind::Home));
+        // The wheel moves one day (wheel down = next day).
+        lazy(move |a| (WM_MOUSEWHEEL, 0xFF88usize << 16, screen(grid_center(a))));
+        lazy(|a| {
+            assert_eq!(a.selected(), Date::new(2027, 1, 5).unwrap());
+            (WM_KEYDOWN, 0x0D, 0)
+        });
         msg(WM_CHAR, 0x0D, 0);
-        // Drag 09:00 -> 10:00 on the timeline to create an event.
+        // Drag 09:00 -> 10:00 on the free left part of the timeline.
         let tl = |m_: f32| {
             move |a: &App| {
+                assert_eq!(a.view(), View::Day);
                 let g = a.day_geom();
-                ((g.area_x0 + g.area_x1) / 2.0, a.min_to_y(&g, m_) + 1.0)
+                (g.grid.x0 + a.layout().d(120.0), a.min_to_y(&g, m_) + 1.0)
             }
         };
         at(WM_LBUTTONDOWN, 1, tl(540.0));
@@ -1197,22 +1622,57 @@ mod tests {
             (WM_CHAR, 0x16, 0)
         });
         msg(WM_KEYDOWN, 0x0D, 0);
+        // Escape closes the event form.
+        msg(WM_KEYDOWN, 0x1B, 0);
         msg(WM_TIMER, TIMER_ID, 0);
         msg(WM_PAINT, 0, 0);
-        // Wheel over the timeline (screen coordinates), then leave.
-        lazy(|a| {
+        // Wheel over the timeline: next day.
+        lazy(move |a| {
+            assert!(a.panel().is_none());
             let g = a.day_geom();
-            let (x, y) = (
-                g.timeline.cx() as i32 + WINDOW_ORIGIN.0,
-                g.timeline.cy() as i32 + WINDOW_ORIGIN.1,
-            );
-            (WM_MOUSEWHEEL, (0xFF88usize) << 16, lp(x, y))
+            (
+                WM_MOUSEWHEEL,
+                0xFF88usize << 16,
+                screen((g.grid.cx(), g.grid.cy())),
+            )
         });
         msg(WM_MOUSELEAVE, 0, 0);
         // Capture lost in the middle of a drag (alt-tab).
         at(WM_LBUTTONDOWN, 1, tl(780.0));
         at(WM_MOUSEMOVE, 1, tl(840.0));
         msg(WM_CAPTURECHANGED, 0, 0);
+        // Settings: turn on "Close to tray". The panel animation runs on the frame timer.
+        let button = |i: usize| {
+            move |a: &App| {
+                let r = a.layout().button(i);
+                (r.cx(), r.cy())
+            }
+        };
+        at(WM_LBUTTONDOWN, 1, button(2));
+        at(WM_LBUTTONUP, 0, button(2));
+        msg(WM_TIMER, FRAME_TIMER, 0);
+        let row = |a: &App| {
+            assert_eq!(a.panel(), Some(Panel::Settings));
+            let ui = a.panel_ui().expect("settings panel");
+            let r = ui
+                .hits
+                .iter()
+                .find(|(_, h)| *h == Hit::Row(3))
+                .expect("close to tray row")
+                .0;
+            (r.cx(), r.cy())
+        };
+        at(WM_LBUTTONDOWN, 1, row);
+        at(WM_LBUTTONUP, 0, row);
+        msg(WM_KEYDOWN, 0x1B, 0);
+        // Close hides the window in the tray; a double click on the icon shows it.
+        lazy(|a| {
+            assert!(a.close_to_tray());
+            (WM_CLOSE, 0, 0)
+        });
+        msg(WM_TRAY, 1, WM_LBUTTONDBLCLK as LPARAM);
+        // Explorer restarts: the icon comes back.
+        msg(TASKBAR_MSG, 0, 0);
         // DPI change resizes the window synchronously.
         let rect = Box::leak(Box::new(RECT {
             left: 0,
@@ -1227,7 +1687,8 @@ mod tests {
         msg(WM_PAINT, 0, 0);
         msg(WM_SIZE, 0, lp(1400, 800));
         msg(WM_PAINT, 0, 0);
-        msg(WM_DESTROY, 0, 0);
+        // Tray menu "Exit" ends the program.
+        msg(WM_TRAY, 1, WM_RBUTTONUP as LPARAM);
 
         let code = run();
         assert_eq!(code, 0);
@@ -1236,7 +1697,6 @@ mod tests {
         assert_eq!(mock.message_boxes, 0);
         assert!(mock.blits.len() >= 4, "paints: {:?}", mock.blits);
         assert_eq!(*mock.blits.last().unwrap(), (1400, 800, -800));
-        assert!(mock.blits.iter().any(|b| b.0 == 1400 && b.1 == 800));
         assert!(mock.set_captures >= 2);
         assert!(
             mock.capture_changed_sent >= 1,
@@ -1244,6 +1704,27 @@ mod tests {
         );
         assert!(mock.invalidations > 5);
         assert!(mock.cursors_set > 0);
+        assert_eq!(
+            mock.tray_adds, 2,
+            "icon added at start and after TaskbarCreated"
+        );
+        assert_eq!(mock.tray_deletes, 1, "icon removed on exit");
+        assert_eq!(
+            mock.balloons,
+            vec![(
+                "Standup".to_string(),
+                "11:30AM - 12:00PM, Room 4".to_string()
+            )]
+        );
+        assert!(
+            mock.shows.contains(&SW_HIDE) && mock.shows.contains(&SW_SHOW),
+            "{:?}",
+            mock.shows
+        );
+        assert!(
+            mock.timers_set.contains(&FRAME_TIMER) && mock.timers_killed.contains(&FRAME_TIMER)
+        );
+        assert_eq!(mock.posted, 1);
         assert!(
             STATE.with(|s| s.borrow().is_none()),
             "state dropped after the loop"
@@ -1251,19 +1732,19 @@ mod tests {
 
         let saved =
             std::fs::read_to_string(dir.join("yearview").join("yearview.txt")).expect("data saved");
-        let line = saved
-            .lines()
-            .find(|l| l.starts_with("event "))
-            .expect("event saved");
-        assert!(
-            line.starts_with("event 2028-01-04 540 600 Hi\u{1F600}  there"),
-            "{line}"
-        );
-        let second = saved.lines().filter(|l| l.starts_with("event ")).count();
+        assert!(saved.contains("set close_to_tray 1"), "{saved}");
+        let events: Vec<&str> = saved.lines().filter(|l| l.starts_with("event ")).collect();
         assert_eq!(
-            second, 1,
+            events.len(),
+            2,
             "a create drag ended by capture loss creates nothing: {saved}"
         );
+        let line = events.iter().find(|l| !l.contains("Standup")).unwrap();
+        assert!(
+            line.contains("start=2027-01-05 end=2027-01-05 from=540 to=600"),
+            "{line}"
+        );
+        assert!(line.ends_with("title=Hi\u{1F600}\\s\\sthere"), "{line}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

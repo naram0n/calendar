@@ -9,6 +9,7 @@ pub mod app;
 pub mod canvas;
 pub mod date;
 pub mod font;
+pub mod holidays;
 pub mod icons;
 pub mod input;
 pub mod layout;

@@ -16,8 +16,6 @@ pub enum IconKind {
     Refresh,
 }
 
-pub const BUTTON_LABELS: [&str; 3] = ["Notifications", "Themes", "Settings"];
-
 #[derive(Clone, Copy, Debug)]
 pub struct Layout {
     pub w: f32,
@@ -62,24 +60,47 @@ impl Layout {
         Rect::new(self.lx(1298.629), self.y(263.688), self.w, self.y(578.02))
     }
 
-    pub fn chevron_hit(&self) -> Rect {
-        Rect::new(self.lx(50.0), self.y(280.0), self.lx(185.0), self.y(412.0))
-    }
-
-    pub fn year_origin(&self) -> (f32, f32) {
+    /// Big date title ("6/16/27"): left x, baseline.
+    pub fn date_origin(&self) -> (f32, f32) {
         (self.lx(255.747), self.y(409.455))
     }
-    pub fn year_size(&self) -> f32 {
+    pub fn date_size(&self) -> f32 {
         self.d(230.0)
     }
-    pub fn counter_baseline(&self) -> f32 {
-        self.y(391.942)
+    /// Clock under the date title.
+    pub fn clock_origin(&self) -> (f32, f32) {
+        (self.lx(257.884), self.y(505.155))
     }
-    pub fn counter_size(&self) -> f32 {
+    pub fn clock_size(&self) -> f32 {
+        self.d(71.0)
+    }
+    /// "Special view" / "Habit chart" title: left x, baseline.
+    pub fn mode_title_origin(&self) -> (f32, f32) {
+        (self.lx(240.591), self.y(392.283))
+    }
+    pub fn mode_title_size(&self) -> f32 {
         self.d(130.0)
     }
-    pub fn counter_gap(&self) -> f32 {
-        self.d(93.434)
+    pub fn mode_clock_origin(&self) -> (f32, f32) {
+        (self.lx(240.591), self.y(478.662))
+    }
+    /// Center of the ">" chevron before the mode title.
+    pub fn mode_chevron(&self) -> (f32, f32) {
+        (self.lx(168.758), self.y(351.647))
+    }
+
+    /// Day view: the 24-hour timeline grid.
+    pub fn day_grid(&self) -> Rect {
+        Rect::new(
+            self.lx(189.138),
+            self.y(670.216),
+            self.rx(3676.282),
+            self.by(2013.85),
+        )
+    }
+    /// Day view hint line: left x, baseline.
+    pub fn day_hint(&self) -> (f32, f32) {
+        (self.lx(181.058), self.y(639.838))
     }
 
     /// Visual bounds of a header icon.
@@ -121,7 +142,7 @@ impl Layout {
     }
 
     pub fn month_label_x(&self) -> f32 {
-        self.lx(163.44)
+        self.lx(158.996)
     }
 
     /// Pixel-snapped column (32 values) and row (13 values) boundaries.

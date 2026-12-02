@@ -2,20 +2,39 @@
 //! feeds [`Input`] events and blits the frame from [`App::frame`].
 
 mod render;
+mod ui;
+
+use std::collections::HashSet;
 
 use crate::canvas::{Canvas, Rect};
-use crate::date::{Date, MAX_YEAR, MIN_YEAR};
+use crate::date::{
+    format_mdy_long, format_mdy_short, format_time, parse_date, parse_time, Date, MAX_YEAR,
+    MIN_YEAR,
+};
 use crate::font::Font;
 use crate::input::{Button, Cursor, Input, Key, Mods, Response};
 use crate::layout::{IconKind, Layout};
-use crate::store::{Event, Store, DAY_MINUTES, MIN_DURATION};
+use crate::store::{clamp_range, move_item, Event, Mark, Store, DAY_MINUTES, MIN_DURATION};
 use crate::text::Text;
 use crate::textedit::TextEdit;
-use crate::theme::{Theme, THEMES};
+use crate::theme::{hex, parse_hex, Palette, Rgb};
 
-/// Hours visible in the day timeline without scrolling.
-pub const VISIBLE_HOURS: f32 = 12.0;
+pub use ui::{Item, Ui};
+
 const TOAST_MS: u64 = 2600;
+pub const PANEL_ANIM_MS: u64 = 160;
+pub const CARD_ANIM_MS: u64 = 260;
+/// Events shorter than this many minutes show as a small circle.
+pub const SHORT_EVENT: u16 = 30;
+/// Tilt of today's card, radians (mockup: about -5.8 degrees).
+pub const CARD_ANGLE: f32 = -0.1012;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Home,
+    Special,
+    Habit,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
@@ -27,27 +46,37 @@ pub enum View {
 pub enum Panel {
     Notifications,
     Themes,
+    ThemeEditor(u32),
     Settings,
+    SpecialMenu,
+    HabitMenu,
+    UpdateChart,
+    EventForm(u64),
 }
 
-impl Panel {
-    pub fn index(self) -> usize {
-        match self {
-            Panel::Notifications => 0,
-            Panel::Themes => 1,
-            Panel::Settings => 2,
-        }
-    }
-    pub fn from_index(i: usize) -> Panel {
-        match i {
-            0 => Panel::Notifications,
-            1 => Panel::Themes,
-            _ => Panel::Settings,
-        }
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorTarget {
+    Type(u32),
+    Habit(u32),
+    ThemeSlot(u32, usize),
+    Event(u64),
 }
 
-pub const SETTING_LABELS: [&str; 3] = ["24-hour clock", "Shade weekends", "Show day counter"];
+/// A text field that can be edited.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Field {
+    TypeName(u32),
+    HabitName(u32),
+    ThemeName(u32),
+    Hex(ColorTarget),
+    Title(u64),
+    Location(u64),
+    StartTime(u64),
+    EndTime(u64),
+    StartDate(u64),
+    EndDate(u64),
+    NotifyAt(u64),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EventPart {
@@ -55,26 +84,64 @@ pub enum EventPart {
     Top,
     Bottom,
     Delete,
+    Notify,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormCheck {
+    Multiday,
+    NoLocation,
+    Notify,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum List {
+    Types,
+    Habits,
+    Themes,
 }
 
 /// What is under the mouse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit {
     None,
-    Chevron,
-    Icon(IconKind),
-    Button(usize),
-    PanelRow(usize),
-    PanelBody,
     Header,
+    /// The date title (Home mode, day view).
+    Title,
+    /// The "Special view" / "Habit chart" title with its chevron.
+    MenuTitle,
+    Mode(Mode),
+    Button(usize),
     Day(Date),
     EmptyCell,
-    DayPrev,
-    DayNext,
-    DayBack,
-    DayNew,
-    Event { id: u64, part: EventPart },
     Timeline,
+    Event {
+        id: u64,
+        part: EventPart,
+    },
+    PanelBody,
+    Row(usize),
+    RowHandle(usize),
+    RowCheck(usize),
+    RowSwatch(usize),
+    RowDelete(usize),
+    RowRadio(usize),
+    RowEdit(usize),
+    AddNew,
+    EditorDelete,
+    EditorName,
+    EditorRadio,
+    EditorBack,
+    EditorSwatch(usize),
+    ChartClose,
+    ChartMark(Mark),
+    ChartHabit,
+    Field(Field),
+    Check(FormCheck),
+    FormType(Option<u32>),
+    FormColor,
+    PickerSwatch(usize),
+    PickerBody,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -98,13 +165,20 @@ enum Drag {
     ResizeBottom {
         id: u64,
     },
+    Reorder {
+        list: List,
+        from: usize,
+        to: usize,
+        start_y: f32,
+        pitch: f32,
+        moved: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
 struct Edit {
-    id: u64,
-    field: TextEdit,
-    is_new: bool,
+    field: Field,
+    buf: TextEdit,
 }
 
 struct Toast {
@@ -112,45 +186,40 @@ struct Toast {
     until_ms: u64,
 }
 
-/// Geometry of the day view.
+/// Day view geometry.
 #[derive(Clone, Copy, Debug)]
 pub struct DayGeom {
-    pub title_baseline: f32,
-    pub title_size: f32,
-    pub prev: Rect,
-    pub next: Rect,
-    pub date_x: f32,
-    pub new_btn: Rect,
-    pub back_btn: Rect,
-    pub timeline: Rect,
-    pub area_x0: f32,
-    pub area_x1: f32,
-    pub hour_h: f32,
+    pub grid: Rect,
+    pub row_h: f32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PanelRow {
-    Upcoming { id: u64, date: Date },
-    Empty,
-    Theme(usize),
-    Toggle(usize),
-}
-
+/// An event as placed on the day timeline.
 #[derive(Clone, Debug)]
-pub struct PanelGeom {
+pub struct EvBox {
+    pub id: u64,
     pub rect: Rect,
-    pub title: Option<(&'static str, f32)>,
-    pub rows: Vec<(Rect, PanelRow)>,
+    /// Shorter than [`SHORT_EVENT`]: drawn as a circle in `rect`.
+    pub circle: bool,
+    pub seg: (u16, u16),
+    pub color: Rgb,
 }
+
+pub const PICKER_COLORS: [Rgb; 16] = [
+    0xB88C8C, 0xA66565, 0xE0A458, 0xCED164, 0x6FA66A, 0x3F8F6B, 0x6590A6, 0x344AC2, 0x9C65A6,
+    0xCC3FBC, 0xFFFFFF, 0xB3B3B3, 0x949494, 0x5B5B5B, 0x2B2B2B, 0x000000,
+];
 
 pub struct App {
     layout: Layout,
     canvas: Canvas,
     text: Text,
     store: Store,
+    mode: Mode,
     view: View,
     panel: Option<Panel>,
-    year: i32,
+    panel_ms: u64,
+    picker: Option<(ColorTarget, Rect)>,
+    edit: Option<Edit>,
     selected: Date,
     today: Date,
     now_min: u16,
@@ -158,11 +227,15 @@ pub struct App {
     hover: Hit,
     mouse: Option<(f32, f32)>,
     wheel_acc: f32,
-    scroll: f32,
     sel_event: Option<u64>,
-    edit: Option<Edit>,
+    form_new: bool,
+    form_dirty: bool,
     drag: Option<Drag>,
     toast: Option<Toast>,
+    list_scroll: usize,
+    card_ms: u64,
+    fired: HashSet<(u64, Date)>,
+    notices: Vec<(String, String)>,
     dirty: bool,
 }
 
@@ -176,15 +249,15 @@ fn snap_down(m: f32, step: f32) -> u16 {
     ((m / step).floor() * step).clamp(0.0, DAY_MINUTES as f32) as u16
 }
 
-/// Side-by-side columns for overlapping events (input sorted by start).
-/// Returns (column, column count) per event.
-pub fn layout_columns(events: &[Event]) -> Vec<(usize, usize)> {
-    let mut out = vec![(0usize, 1usize); events.len()];
+/// Lanes for overlapping time ranges (input sorted by start).
+/// Returns (lane, lane count of the overlap group) per range.
+pub fn layout_columns(segs: &[(u16, u16)]) -> Vec<(usize, usize)> {
+    let mut out = vec![(0usize, 1usize); segs.len()];
     let mut cluster_start = 0;
     let mut cluster_end = 0u16;
     let mut col_ends: Vec<u16> = Vec::new();
-    for (i, e) in events.iter().enumerate() {
-        if i > cluster_start && e.start >= cluster_end {
+    for (i, &(s, e)) in segs.iter().enumerate() {
+        if i > cluster_start && s >= cluster_end {
             for slot in &mut out[cluster_start..i] {
                 slot.1 = col_ends.len().max(1);
             }
@@ -192,24 +265,39 @@ pub fn layout_columns(events: &[Event]) -> Vec<(usize, usize)> {
             cluster_start = i;
             cluster_end = 0;
         }
-        let col = match col_ends.iter().position(|&end| end <= e.start) {
+        let col = match col_ends.iter().position(|&end| end <= s) {
             Some(c) => {
-                col_ends[c] = e.end;
+                col_ends[c] = e;
                 c
             }
             None => {
-                col_ends.push(e.end);
+                col_ends.push(e);
                 col_ends.len() - 1
             }
         };
         out[i].0 = col;
-        cluster_end = cluster_end.max(e.end);
+        cluster_end = cluster_end.max(e);
     }
-    let n = events.len();
+    let n = segs.len();
     for slot in &mut out[cluster_start..n] {
         slot.1 = col_ends.len().max(1);
     }
     out
+}
+
+/// "1HR", "30MIN", "1HR 30MIN".
+pub fn duration_label(minutes: u16) -> String {
+    let (h, m) = (minutes / 60, minutes % 60);
+    match (h, m) {
+        (0, m) => format!("{m}MIN"),
+        (h, 0) => format!("{h}HR"),
+        (h, m) => format!("{h}HR {m}MIN"),
+    }
+}
+
+fn ease_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t)
 }
 
 impl App {
@@ -221,9 +309,12 @@ impl App {
             canvas: Canvas::new(w, h),
             text: Text::new(font),
             store,
+            mode: Mode::Home,
             view: View::Year,
             panel: None,
-            year: today.year,
+            panel_ms: 0,
+            picker: None,
+            edit: None,
             selected: today,
             today,
             now_min: minute.min(DAY_MINUTES - 1),
@@ -231,31 +322,42 @@ impl App {
             hover: Hit::None,
             mouse: None,
             wheel_acc: 0.0,
-            scroll: 7.0 * 60.0,
             sel_event: None,
-            edit: None,
+            form_new: false,
+            form_dirty: false,
             drag: None,
             toast: None,
+            list_scroll: 0,
+            card_ms: 0,
+            fired: HashSet::new(),
+            notices: Vec::new(),
             dirty: true,
         }
     }
 
     // ----- read access (backend, tests, snapshots) -----
 
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
     pub fn view(&self) -> View {
         self.view
     }
     pub fn panel(&self) -> Option<Panel> {
         self.panel
     }
-    pub fn year(&self) -> i32 {
-        self.year
+    pub fn picker_open(&self) -> bool {
+        self.picker.is_some()
     }
     pub fn selected(&self) -> Date {
         self.selected
     }
     pub fn store(&self) -> &Store {
         &self.store
+    }
+    /// Mutable data access for tests and tools. Call [`App::invalidate`] after.
+    pub fn store_mut(&mut self) -> &mut Store {
+        &mut self.store
     }
     pub fn layout(&self) -> &Layout {
         &self.layout
@@ -266,17 +368,50 @@ impl App {
     pub fn is_editing(&self) -> bool {
         self.edit.is_some()
     }
+    pub fn editing_field(&self) -> Option<Field> {
+        self.edit.as_ref().map(|e| e.field)
+    }
     pub fn edit_text(&self) -> Option<&str> {
-        self.edit.as_ref().map(|e| e.field.text.as_str())
+        self.edit.as_ref().map(|e| e.buf.text.as_str())
     }
     pub fn toast_text(&self) -> Option<&str> {
         self.toast.as_ref().map(|t| t.text.as_str())
     }
-    pub fn theme(&self) -> &'static Theme {
-        &THEMES[self.store.settings.theme.min(THEMES.len() - 1)]
+    pub fn palette(&self) -> Palette {
+        Palette::new(self.store.active_theme())
     }
-    pub fn scroll_minutes(&self) -> f32 {
-        self.scroll
+    pub fn invalidate(&mut self) {
+        self.dirty = true;
+    }
+
+    /// The backend calls this with a monotonic millisecond clock before each
+    /// input, so animations start at the right time.
+    pub fn set_now_ms(&mut self, ms: u64) {
+        self.now_ms = ms;
+    }
+
+    /// True while an animation runs (the backend then sends frames).
+    pub fn wants_frames(&self) -> bool {
+        if self.store.settings.no_animations {
+            return false;
+        }
+        let panel_anim = self.panel.is_some() && self.now_ms < self.panel_ms + PANEL_ANIM_MS;
+        let card_anim = self.now_ms < self.card_ms + CARD_ANIM_MS;
+        panel_anim || card_anim
+    }
+
+    /// Notifications due since the last call: (title, body).
+    pub fn take_notifications(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.notices)
+    }
+
+    pub fn close_to_tray(&self) -> bool {
+        self.store.settings.close_to_tray
+    }
+
+    /// The tray icon is needed for "close to tray" and for notifications.
+    pub fn tray_wanted(&self) -> bool {
+        self.store.settings.close_to_tray || self.store.settings.notifications
     }
 
     /// Shows a short message at the bottom of the window.
@@ -290,7 +425,7 @@ impl App {
 
     /// Renders if needed and returns the frame (0x00RRGGBB, top-down rows).
     pub fn frame(&mut self) -> (&[u32], usize, usize) {
-        if self.dirty && self.canvas.w > 0 && self.canvas.h > 0 {
+        if (self.dirty || self.wants_frames()) && self.canvas.w > 0 && self.canvas.h > 0 {
             self.render_frame();
             self.dirty = false;
         }
@@ -301,276 +436,344 @@ impl App {
         if let Some(d) = self.drag {
             return match d {
                 Drag::ResizeTop { .. } | Drag::ResizeBottom { .. } => Cursor::SizeNS,
-                Drag::Move { moved: true, .. } => Cursor::Move,
+                Drag::Move { moved: true, .. } | Drag::Reorder { .. } => Cursor::Move,
                 _ => Cursor::Arrow,
             };
         }
         match self.hover {
-            Hit::Chevron
-            | Hit::Icon(_)
-            | Hit::Button(_)
-            | Hit::PanelRow(_)
-            | Hit::DayPrev
-            | Hit::DayNext
-            | Hit::DayBack
-            | Hit::DayNew => Cursor::Hand,
-            Hit::Event {
-                part: EventPart::Delete,
-                ..
-            } => Cursor::Hand,
+            Hit::None
+            | Hit::Header
+            | Hit::PanelBody
+            | Hit::EmptyCell
+            | Hit::Day(_)
+            | Hit::Timeline
+            | Hit::PickerBody => Cursor::Arrow,
             Hit::Event {
                 part: EventPart::Top | EventPart::Bottom,
                 ..
             } => Cursor::SizeNS,
             Hit::Event {
-                id,
                 part: EventPart::Body,
-            } => {
-                if self.edit.as_ref().is_some_and(|e| e.id == id) {
-                    Cursor::IBeam
-                } else {
-                    Cursor::Arrow
-                }
-            }
-            _ => Cursor::Arrow,
+                ..
+            } => Cursor::Arrow,
+            Hit::RowHandle(_) => Cursor::Move,
+            Hit::Field(_) => Cursor::IBeam,
+            _ => Cursor::Hand,
         }
     }
 
-    // ----- geometry -----
+    /// Progress (0..=1) of the panel drop-down animation.
+    pub fn panel_progress(&self) -> f32 {
+        if self.store.settings.no_animations {
+            return 1.0;
+        }
+        ease_out(self.now_ms.saturating_sub(self.panel_ms) as f32 / PANEL_ANIM_MS as f32)
+    }
+
+    /// Progress (0..=1) of today's card tilt animation.
+    pub fn card_progress(&self) -> f32 {
+        if self.store.settings.no_animations {
+            return 1.0;
+        }
+        ease_out(self.now_ms.saturating_sub(self.card_ms) as f32 / CARD_ANIM_MS as f32)
+    }
+
+    // ----- day view geometry -----
 
     pub fn day_geom(&self) -> DayGeom {
-        let l = &self.layout;
-        let g = l.grid();
-        let title_h = l.d(140.0);
-        let title_size = l.d(84.0);
-        let title_baseline = g.y0 + title_h / 2.0 + self.text.cap(title_size) / 2.0;
-        let arrow = l.d(90.0);
-        let prev = Rect::xywh(g.x0, g.y0 + (title_h - arrow) / 2.0, arrow, arrow);
-        let date_x = prev.x1 + l.d(30.0);
-        let date_w = self.text.width(&self.selected.long_label(), title_size);
-        let next = Rect::xywh(date_x + date_w + l.d(30.0), prev.y0, arrow, arrow);
-        let bh = l.d(90.45);
-        let bw = l.d(432.025);
-        let gap = l.d(52.866);
-        let by0 = g.y0 + (title_h - bh) / 2.0;
-        let back_btn = Rect::new(g.x1 - bw, by0, g.x1, by0 + bh);
-        let new_btn = Rect::new(back_btn.x0 - gap - bw, by0, back_btn.x0 - gap, by0 + bh);
-        let timeline = Rect::new(
-            g.x0,
-            g.y0 + title_h + l.d(20.0),
-            g.x1,
-            g.y1.max(g.y0 + title_h + l.d(21.0)),
-        );
-        let hour_h = (timeline.h() / VISIBLE_HOURS).max(0.5);
+        let g = self.layout.day_grid();
         DayGeom {
-            title_baseline,
-            title_size,
-            prev,
-            next,
-            date_x,
-            new_btn,
-            back_btn,
-            timeline,
-            area_x0: timeline.x0 + l.d(210.0),
-            area_x1: timeline.x1 - l.d(40.0),
-            hour_h,
+            grid: g,
+            row_h: (g.h() / 24.0).max(0.5),
         }
-    }
-
-    fn max_scroll(&self) -> f32 {
-        DAY_MINUTES as f32 - VISIBLE_HOURS * 60.0
     }
 
     pub fn min_to_y(&self, g: &DayGeom, m: f32) -> f32 {
-        g.timeline.y0 + (m - self.scroll) * g.hour_h / 60.0
+        g.grid.y0 + m * g.row_h / 60.0
     }
 
     pub fn y_to_min(&self, g: &DayGeom, y: f32) -> f32 {
-        (self.scroll + (y - g.timeline.y0) * 60.0 / g.hour_h).clamp(0.0, DAY_MINUTES as f32)
+        ((y - g.grid.y0) * 60.0 / g.row_h).clamp(0.0, DAY_MINUTES as f32)
     }
 
-    /// Rectangles of the selected day's events, in `events_on` order.
-    pub fn event_rects(&self, g: &DayGeom) -> Vec<(u64, Rect)> {
+    /// Events of the selected day placed in lanes, in `events_on` order.
+    pub fn event_boxes(&self, g: &DayGeom) -> Vec<EvBox> {
         let l = &self.layout;
-        let evs = self.store.events_on(self.selected);
-        let cols = layout_columns(evs);
-        let w = (g.area_x1 - g.area_x0).max(1.0);
+        let day = self.selected;
+        let evs = self.store.events_on(day);
+        let segs: Vec<(u16, u16)> = evs
+            .iter()
+            .map(|e| e.segment_on(day).unwrap_or((0, 1)))
+            .collect();
+        let cols = layout_columns(&segs);
+        let lanes = cols.iter().map(|c| c.0 + 1).max().unwrap_or(1);
+        // Lanes start where the mockup puts them; the space on the left
+        // stays free for clicks that add events.
+        let lead = l.d(459.7).min(g.grid.w() * 0.2);
+        let x0 = g.grid.x0 + lead;
+        let avail = (g.grid.w() - lead - l.d(40.0)).max(1.0);
+        let (mut lane_w, mut gap) = (l.d(422.0), l.d(84.0));
+        if lanes as f32 * (lane_w + gap) - gap > avail {
+            gap = l.d(12.0);
+            lane_w = ((avail - gap * (lanes - 1) as f32) / lanes as f32).max(1.0);
+        }
+        let r = l.d(21.4).max(4.0);
         evs.iter()
+            .zip(segs)
             .zip(cols)
-            .map(|(e, (c, n))| {
-                let cw = w / n as f32;
-                let x0 = g.area_x0 + cw * c as f32 + l.d(6.0);
-                let x1 = (x0 + cw - l.d(12.0)).max(x0 + 1.0);
-                let y0 = self.min_to_y(g, e.start as f32) + 1.0;
-                let y1 = (self.min_to_y(g, e.end as f32) - 1.0).max(y0 + 1.0);
-                (e.id, Rect::new(x0, y0, x1, y1))
+            .map(|((e, seg), (col, _))| {
+                let x = x0 + col as f32 * (lane_w + gap);
+                let y0 = self.min_to_y(g, seg.0 as f32);
+                let y1 = self.min_to_y(g, seg.1 as f32);
+                let circle = seg.1 - seg.0 < SHORT_EVENT;
+                let rect = if circle {
+                    let cy = (y0 + r).min(g.grid.y1 - r);
+                    let cx = x + lane_w / 2.0;
+                    Rect::new(cx - r, cy - r, cx + r, cy + r)
+                } else {
+                    Rect::new(x, y0, x + lane_w, y1.max(y0 + 2.0))
+                };
+                EvBox {
+                    id: e.id,
+                    rect,
+                    circle,
+                    seg,
+                    color: self.store.event_color(e),
+                }
             })
             .collect()
     }
 
-    /// The "×" delete button of a selected event, if the event is big enough.
-    pub fn delete_rect(&self, r: Rect) -> Option<Rect> {
-        let l = &self.layout;
-        let size = l.d(56.0);
-        if r.h() >= l.d(66.0) && r.w() >= l.d(180.0) {
-            Some(Rect::xywh(
-                r.x1 - size - l.d(8.0),
-                r.y0 + l.d(6.0),
-                size,
-                size,
-            ))
-        } else {
-            None
-        }
-    }
-
-    pub fn panel_geom(&self) -> Option<PanelGeom> {
-        let p = self.panel?;
-        let l = &self.layout;
-        let b = l.button(p.index());
-        let width = l.d(match p {
-            Panel::Notifications => 1100.0,
-            Panel::Themes => 560.0,
-            Panel::Settings => 720.0,
-        });
-        let x1 = b.x1;
-        let x0 = x1 - width;
-        let pad = l.d(20.0);
-        let row_h = l.d(96.0);
-        let top = b.y1 + l.d(28.0);
-        let mut y = top + pad;
-        let mut title = None;
-        let mut rows = Vec::new();
-        let mut push = |y: &mut f32, kind: PanelRow| {
-            rows.push((Rect::new(x0 + pad, *y, x1 - pad, *y + row_h), kind));
-            *y += row_h;
-        };
-        match p {
-            Panel::Notifications => {
-                title = Some(("Upcoming", y + l.d(62.0)));
-                y += l.d(90.0);
-                let ups = self.store.upcoming(self.today, self.now_min, 8);
-                if ups.is_empty() {
-                    push(&mut y, PanelRow::Empty);
-                }
-                for e in ups {
-                    push(
-                        &mut y,
-                        PanelRow::Upcoming {
-                            id: e.id,
-                            date: e.date,
-                        },
-                    );
-                }
-            }
-            Panel::Themes => {
-                for i in 0..THEMES.len() {
-                    push(&mut y, PanelRow::Theme(i));
-                }
-            }
-            Panel::Settings => {
-                for i in 0..SETTING_LABELS.len() {
-                    push(&mut y, PanelRow::Toggle(i));
-                }
-            }
-        }
-        Some(PanelGeom {
-            rect: Rect::new(x0, top, x1, y + pad),
-            title,
-            rows,
-        })
-    }
+    // ----- hit testing -----
 
     pub fn hit(&self, x: f32, y: f32) -> Hit {
-        let l = &self.layout;
-        if let Some(pg) = self.panel_geom() {
-            if pg.rect.contains(x, y) {
-                for (i, (r, kind)) in pg.rows.iter().enumerate() {
-                    if r.contains(x, y) && *kind != PanelRow::Empty {
-                        return Hit::PanelRow(i);
-                    }
-                }
-                return Hit::PanelBody;
+        if let Some(ui) = self.picker_ui() {
+            if let Some(h) = ui.hit(x, y) {
+                return h;
             }
         }
-        if l.chevron_hit().contains(x, y) {
-            return Hit::Chevron;
-        }
-        for icon in [IconKind::Home, IconKind::Star, IconKind::Refresh] {
-            if l.icon_hit(icon).contains(x, y) {
-                return Hit::Icon(icon);
+        if let Some(ui) = self.panel_ui() {
+            if let Some(h) = ui.hit(x, y) {
+                return h;
             }
         }
-        for i in 0..3 {
-            if l.button(i).contains(x, y) {
-                return Hit::Button(i);
-            }
-        }
-        if y < l.grid().y0 {
-            return Hit::Header;
+        if let Some(h) = self.hit_header(x, y) {
+            return h;
         }
         match self.view {
-            View::Year => match l.cell_at(x, y) {
-                Some((row, col)) => match Date::new(self.year, row as u8 + 1, col as u8 + 1) {
-                    Some(d) => Hit::Day(d),
-                    None => Hit::EmptyCell,
-                },
+            View::Year => match self.layout.cell_at(x, y) {
+                Some((row, col)) => {
+                    match Date::new(self.selected.year, row as u8 + 1, col as u8 + 1) {
+                        Some(d) => Hit::Day(d),
+                        None => Hit::EmptyCell,
+                    }
+                }
                 None => Hit::None,
             },
             View::Day => self.hit_day(x, y),
         }
     }
 
+    fn title_rect(&self) -> Rect {
+        let l = &self.layout;
+        if self.view == View::Day || self.mode == Mode::Home {
+            let (x, _) = l.date_origin();
+            let w = self
+                .text
+                .width(&format_mdy_short(self.selected), l.date_size());
+            Rect::new(x - l.d(20.0), l.y(240.0), x + w + l.d(20.0), l.y(440.0))
+        } else {
+            let (x, _) = l.mode_title_origin();
+            let w = self.text.width(self.mode_title(), l.mode_title_size());
+            Rect::new(l.lx(120.0), l.y(290.0), x + w + l.d(20.0), l.y(420.0))
+        }
+    }
+
+    pub fn mode_title(&self) -> &'static str {
+        match self.mode {
+            Mode::Special => "Special view",
+            Mode::Habit => "Habit chart",
+            Mode::Home => "",
+        }
+    }
+
+    pub fn button_label(&self, i: usize) -> &'static str {
+        match i {
+            0 => match self.mode {
+                Mode::Home => "Notifications",
+                Mode::Special => "Add/Edit",
+                Mode::Habit => "Update chart",
+            },
+            1 => "Themes",
+            _ => "Settings",
+        }
+    }
+
+    fn hit_header(&self, x: f32, y: f32) -> Option<Hit> {
+        let l = &self.layout;
+        for (icon, mode) in [
+            (IconKind::Home, Mode::Home),
+            (IconKind::Star, Mode::Special),
+            (IconKind::Refresh, Mode::Habit),
+        ] {
+            if l.icon_hit(icon).contains(x, y) {
+                return Some(Hit::Mode(mode));
+            }
+        }
+        for i in 0..3 {
+            if l.button(i).contains(x, y) {
+                return Some(Hit::Button(i));
+            }
+        }
+        if self.title_rect().contains(x, y) {
+            return Some(if self.view == View::Year && self.mode != Mode::Home {
+                Hit::MenuTitle
+            } else {
+                Hit::Title
+            });
+        }
+        let top = match self.view {
+            View::Year => l.grid().y0,
+            View::Day => l.day_grid().y0,
+        };
+        (y < top).then_some(Hit::Header)
+    }
+
+    /// Delete cross and notification box of an event block.
+    pub fn event_parts(&self, b: &EvBox) -> (Option<Rect>, Option<Rect>) {
+        let l = &self.layout;
+        if b.circle {
+            return (None, None);
+        }
+        let r = b.rect;
+        let hit = |cx: f32, cy: f32| {
+            let s = l.d(44.0).max(10.0);
+            Rect::xywh(cx - s / 2.0, cy - s / 2.0, s, s)
+        };
+        if self.is_large_block(r) {
+            let del = hit(r.x1 - l.d(44.0), r.y0 + l.d(54.0));
+            let notify = self
+                .large_block_lines(b)
+                .1
+                .map(|base| {
+                    let s = l.d(24.0);
+                    let x1 = r.x1 - l.d(32.0);
+                    Rect::new(x1 - s, base - s * 0.8, x1, base + s * 0.2)
+                })
+                .map(|bx| bx.expand(l.d(8.0)));
+            (Some(del), notify)
+        } else if r.h() >= l.d(46.0) {
+            (Some(hit(r.x1 - l.d(48.5), r.y0 + l.d(17.0))), None)
+        } else {
+            (Some(hit(r.x1 - l.d(46.5), r.cy())), None)
+        }
+    }
+
+    pub fn is_large_block(&self, r: Rect) -> bool {
+        r.h() >= self.layout.d(110.0) && r.w() >= self.layout.d(200.0)
+    }
+
+    /// Text lines of a large block: (text, baseline) and the baseline of the
+    /// "Notification?" line.
+    pub fn large_block_lines(&self, b: &EvBox) -> (Vec<(String, f32)>, Option<f32>) {
+        let l = &self.layout;
+        let Some(e) = self.store.event(b.id) else {
+            return (Vec::new(), None);
+        };
+        let r = b.rect;
+        let size = l.d(31.0);
+        let pitch = l.d(37.0);
+        let max_w = r.w() - l.d(36.0) - l.d(70.0);
+        let mut lines = Vec::new();
+        let mut y = r.y0 + l.d(62.0);
+        let title = if e.title.is_empty() {
+            "Untitled".to_string()
+        } else {
+            e.title.clone()
+        };
+        lines.push((self.text.ellipsize(&title, size, max_w), y));
+        y += pitch;
+        lines.push((format!("Time : {}", self.time_label(e, b.seg)), y));
+        y += pitch;
+        if !e.location.is_empty() {
+            for w in self
+                .text
+                .wrap(&e.location, size, r.w() - l.d(72.0))
+                .into_iter()
+                .take(3)
+            {
+                lines.push((w, y));
+                y += pitch;
+            }
+        }
+        y += pitch * 0.6;
+        let notify = (y < r.y1 - l.d(12.0)).then_some(y);
+        lines.retain(|(_, base)| *base < r.y1 - l.d(8.0));
+        (lines, notify)
+    }
+
+    /// "All day", "1HR (00:00-01:00)".
+    pub fn time_label(&self, e: &Event, seg: (u16, u16)) -> String {
+        if seg == (0, DAY_MINUTES) {
+            return "All day".to_string();
+        }
+        let m = self.store.settings.military;
+        format!(
+            "{} ({}-{})",
+            duration_label(seg.1 - seg.0),
+            format_time(seg.0, m),
+            format_time(seg.1, m)
+        ) + if e.is_multiday() { " +" } else { "" }
+    }
+
     fn hit_day(&self, x: f32, y: f32) -> Hit {
         let g = self.day_geom();
-        if g.prev.contains(x, y) {
-            return Hit::DayPrev;
-        }
-        if g.next.contains(x, y) {
-            return Hit::DayNext;
-        }
-        if g.back_btn.contains(x, y) {
-            return Hit::DayBack;
-        }
-        if g.new_btn.contains(x, y) {
-            return Hit::DayNew;
-        }
-        if !g.timeline.contains(x, y) {
+        if !g.grid.contains(x, y) {
             return Hit::None;
         }
-        let rects = self.event_rects(&g);
-        let edge = self.layout.d(14.0).max(4.0);
-        // The selected event is drawn last (on top), so test it first.
-        let ordered = rects
+        let boxes = self.event_boxes(&g);
+        let edge = self.layout.d(12.0).max(4.0);
+        let ordered = boxes
             .iter()
-            .filter(|(id, _)| Some(*id) == self.sel_event)
-            .chain(
-                rects
-                    .iter()
-                    .rev()
-                    .filter(|(id, _)| Some(*id) != self.sel_event),
-            );
-        for &(id, r) in ordered {
-            if Some(id) == self.sel_event {
-                if let Some(dr) = self.delete_rect(r) {
-                    if dr.contains(x, y) {
-                        return Hit::Event {
-                            id,
-                            part: EventPart::Delete,
-                        };
-                    }
+            .filter(|b| Some(b.id) == self.sel_event)
+            .chain(boxes.iter().rev().filter(|b| Some(b.id) != self.sel_event));
+        for b in ordered {
+            if b.circle {
+                let (cx, cy) = (b.rect.cx(), b.rect.cy());
+                let r = b.rect.w() / 2.0;
+                if (x - cx).powi(2) + (y - cy).powi(2) <= r * r {
+                    return Hit::Event {
+                        id: b.id,
+                        part: EventPart::Body,
+                    };
                 }
+                continue;
             }
-            if r.contains(x, y) {
-                let part = if r.h() > edge * 3.0 && y < r.y0 + edge {
-                    EventPart::Top
-                } else if r.h() > edge * 3.0 && y >= r.y1 - edge {
-                    EventPart::Bottom
-                } else {
-                    EventPart::Body
+            if !b.rect.contains(x, y) {
+                continue;
+            }
+            let (del, notify) = self.event_parts(b);
+            if del.is_some_and(|r| r.contains(x, y)) {
+                return Hit::Event {
+                    id: b.id,
+                    part: EventPart::Delete,
                 };
-                return Hit::Event { id, part };
             }
+            if notify.is_some_and(|r| r.contains(x, y)) {
+                return Hit::Event {
+                    id: b.id,
+                    part: EventPart::Notify,
+                };
+            }
+            let single = self.store.event(b.id).is_some_and(|e| !e.is_multiday());
+            let part = if single && b.rect.h() > edge * 3.0 && y < b.rect.y0 + edge {
+                EventPart::Top
+            } else if single && b.rect.h() > edge * 3.0 && y >= b.rect.y1 - edge {
+                EventPart::Bottom
+            } else {
+                EventPart::Body
+            };
+            return Hit::Event { id: b.id, part };
         }
         Hit::Timeline
     }
@@ -590,7 +793,7 @@ impl App {
             Input::Resize { w, h } => {
                 self.layout = Layout::new(w, h);
                 self.canvas.resize(w, h);
-                self.scroll = self.scroll.clamp(0.0, self.max_scroll());
+                self.picker = None;
                 r.repaint = true;
             }
             Input::MouseMove { x, y } => {
@@ -626,13 +829,12 @@ impl App {
                 r.capture = Some(false);
             }
             Input::CaptureLost => {
-                // Another window took the mouse (for example Alt+Tab). Keep
-                // a move or resize as it is, but drop an unfinished new event.
                 if let Some(drag) = self.drag {
-                    if matches!(drag, Drag::Create { .. }) {
-                        self.drag = None;
-                    } else {
-                        self.finish_drag();
+                    // Another window took the mouse: keep a move or resize,
+                    // drop an unfinished new event or reorder.
+                    match drag {
+                        Drag::Create { .. } | Drag::Reorder { .. } => self.drag = None,
+                        _ => self.finish_drag(),
                     }
                     r.repaint = true;
                 }
@@ -655,35 +857,38 @@ impl App {
             }
             Input::Char(c) => {
                 if let Some(e) = self.edit.as_mut() {
-                    r.repaint = e.field.insert(c);
+                    r.repaint = e.buf.insert(c);
                 }
             }
             Input::Paste(s) => {
                 if let Some(e) = self.edit.as_mut() {
-                    r.repaint = e.field.insert_str(&s);
+                    r.repaint = e.buf.insert_str(&s);
                 }
             }
             Input::Tick { today, minute, ms } => {
-                self.now_ms = ms;
+                self.now_ms = self.now_ms.max(ms);
                 let minute = minute.min(DAY_MINUTES - 1);
                 if today != self.today {
                     self.today = today;
+                    self.card_ms = self.now_ms;
                     r.repaint = true;
                 }
                 if minute != self.now_min {
                     self.now_min = minute;
-                    if (self.view == View::Day && self.selected == self.today)
-                        || self.panel == Some(Panel::Notifications)
-                    {
-                        r.repaint = true;
-                    }
+                    r.repaint = true;
                 }
+                // Each event fires once per day (see `fired`).
+                self.check_notifications();
                 if let Some(t) = &self.toast {
-                    if ms >= t.until_ms {
+                    if self.now_ms >= t.until_ms {
                         self.toast = None;
                         r.repaint = true;
                     }
                 }
+            }
+            Input::Frame { ms } => {
+                self.now_ms = self.now_ms.max(ms);
+                r.repaint = true;
             }
         }
         if r.repaint {
@@ -695,77 +900,133 @@ impl App {
         r
     }
 
+    fn check_notifications(&mut self) {
+        if !self.store.settings.notifications {
+            return;
+        }
+        let m = self.store.settings.military;
+        let due: Vec<(u64, String, String)> = self
+            .store
+            .due_notifications(self.today, self.now_min)
+            .into_iter()
+            .map(|e| {
+                let title = if e.title.is_empty() {
+                    "Event".to_string()
+                } else {
+                    e.title.clone()
+                };
+                let mut body = format!("{} - {}", format_time(e.start, m), format_time(e.end, m));
+                if !e.location.is_empty() {
+                    body.push_str(&format!(", {}", e.location));
+                }
+                (e.id, title, body)
+            })
+            .collect();
+        for (id, title, body) in due {
+            if self.fired.insert((id, self.today)) {
+                self.notices.push((title, body));
+            }
+        }
+    }
+
+    fn panel_rect(&self) -> Option<Rect> {
+        self.panel_ui().map(|u| u.rect)
+    }
+
     fn mouse_down(&mut self, x: f32, y: f32, button: Button, double: bool, r: &mut Response) {
         let hit = self.hit(x, y);
-        // An open panel takes the click; a click outside closes it.
-        if self.panel.is_some() {
+        // The color picker sits on top of everything.
+        if self.picker.is_some() {
             match hit {
-                Hit::PanelRow(i) => {
-                    if button == Button::Left {
-                        self.activate_panel_row(i);
+                Hit::PickerSwatch(i) => {
+                    if let Some((target, _)) = self.picker {
+                        self.set_color(target, PICKER_COLORS[i % PICKER_COLORS.len()]);
+                        self.commit_edit_quiet();
+                        self.picker = None;
                     }
                 }
-                Hit::PanelBody => {}
-                Hit::Button(i) if button == Button::Left => self.toggle_panel(i),
-                _ => self.panel = None,
+                Hit::Field(f @ Field::Hex(_)) => self.start_edit(f),
+                Hit::PickerBody => {}
+                _ => {
+                    self.commit_edit();
+                    self.picker = None;
+                }
             }
             return;
         }
-        // A click anywhere except on the event being edited commits the edit.
+        // A click outside the field being edited commits the edit.
         if let Some(e) = &self.edit {
-            let same = matches!(hit, Hit::Event { id, part: EventPart::Body } if id == e.id);
-            if !same {
+            if hit != Hit::Field(e.field) {
                 self.commit_edit();
             }
         }
+        if let Some(p) = self.panel {
+            let inside = self.panel_rect().is_some_and(|pr| pr.contains(x, y));
+            if inside {
+                if button == Button::Left {
+                    self.panel_click(p, hit, double, y, r);
+                }
+                return;
+            }
+            if matches!(p, Panel::EventForm(_)) {
+                // The form closes; the click then acts on what is under it.
+                self.close_form();
+            } else {
+                match hit {
+                    Hit::Button(i) if button == Button::Left => self.press_button(i),
+                    Hit::Mode(m) if button == Button::Left => self.set_mode(m),
+                    Hit::MenuTitle if button == Button::Left => self.toggle_menu(),
+                    _ => self.close_panel(),
+                }
+                return;
+            }
+        }
         if button == Button::Right {
-            match hit {
-                Hit::Chevron => self.step(-1),
-                Hit::Day(d) => self.select(d),
-                _ => {}
+            if let Hit::Day(d) = hit {
+                self.select(d);
             }
             return;
         }
         match hit {
-            Hit::None | Hit::Header | Hit::EmptyCell | Hit::PanelBody | Hit::PanelRow(_) => {
-                self.sel_event = None;
-            }
-            Hit::Chevron => self.step(1),
-            Hit::Icon(IconKind::Home) => self.go_today(),
-            Hit::Icon(IconKind::Star) => self.toggle_star(),
-            Hit::Icon(IconKind::Refresh) => self.reload(),
-            Hit::Button(i) => self.toggle_panel(i),
+            Hit::None | Hit::Header | Hit::EmptyCell | Hit::PanelBody => self.sel_event = None,
+            Hit::Mode(m) => self.set_mode(m),
+            Hit::Button(i) => self.press_button(i),
+            Hit::Title => match self.view {
+                View::Year => self.open_day(self.selected),
+                View::Day => self.back_to_year(),
+            },
+            Hit::MenuTitle => self.toggle_menu(),
             Hit::Day(d) => {
                 self.select(d);
                 if double {
-                    self.open_day(d);
+                    match self.mode {
+                        Mode::Habit => self.open_panel(Panel::UpdateChart),
+                        _ => self.open_day(d),
+                    }
                 }
             }
-            Hit::DayPrev => self.change_day(-1),
-            Hit::DayNext => self.change_day(1),
-            Hit::DayBack => self.back_to_year(),
-            Hit::DayNew => self.new_event(),
             Hit::Event { id, part } => match part {
                 EventPart::Delete => self.delete_event(id),
-                EventPart::Top => {
-                    self.sel_event = Some(id);
-                    self.drag = Some(Drag::ResizeTop { id });
-                    r.capture = Some(true);
+                EventPart::Notify => {
+                    self.store.update_event(id, |e| e.notify = !e.notify);
+                    self.persist();
                 }
-                EventPart::Bottom => {
+                EventPart::Top | EventPart::Bottom => {
                     self.sel_event = Some(id);
-                    self.drag = Some(Drag::ResizeBottom { id });
+                    self.drag = Some(if part == EventPart::Top {
+                        Drag::ResizeTop { id }
+                    } else {
+                        Drag::ResizeBottom { id }
+                    });
                     r.capture = Some(true);
                 }
                 EventPart::Body => {
+                    self.sel_event = Some(id);
                     if double {
-                        self.start_edit(id, false);
-                    } else if self.edit.as_ref().is_some_and(|e| e.id == id) {
-                        self.place_caret(id, x);
-                    } else {
-                        self.sel_event = Some(id);
-                        let g = self.day_geom();
-                        if let Some(e) = self.store.get(id) {
+                        self.open_form(id, false);
+                    } else if let Some(e) = self.store.event(id) {
+                        if !e.is_multiday() {
+                            let g = self.day_geom();
                             let grab = self.y_to_min(&g, y) - e.start as f32;
                             self.drag = Some(Drag::Move {
                                 id,
@@ -783,27 +1044,240 @@ impl App {
                 self.sel_event = None;
                 let g = self.day_geom();
                 let m = self.y_to_min(&g, y);
-                if double {
-                    let start = snap_down(m, 30.0).min(DAY_MINUTES - 60);
-                    self.create_event(start, start + 60);
-                } else {
-                    let a = snap_down(m, 15.0);
-                    self.drag = Some(Drag::Create {
-                        anchor: a,
-                        current: a,
-                        start_y: y,
-                        moved: false,
-                    });
-                    r.capture = Some(true);
+                let a = snap_down(m, 15.0);
+                self.drag = Some(Drag::Create {
+                    anchor: a,
+                    current: a,
+                    start_y: y,
+                    moved: false,
+                });
+                r.capture = Some(true);
+            }
+            _ => {}
+        }
+    }
+
+    fn panel_click(&mut self, p: Panel, hit: Hit, double: bool, y: f32, r: &mut Response) {
+        match (p, hit) {
+            (_, Hit::Field(f)) => self.start_edit(f),
+            (Panel::Notifications, Hit::Row(i)) => {
+                let item = self
+                    .store
+                    .upcoming(self.today, self.now_min, 8)
+                    .get(i)
+                    .map(|e| (e.id, e.start_date));
+                if let Some((id, date)) = item {
+                    self.close_panel();
+                    self.open_day(date);
+                    self.sel_event = Some(id);
                 }
             }
+            (Panel::Settings, Hit::Row(i) | Hit::RowCheck(i)) => {
+                self.store.settings.toggle(i);
+                if i == 4 {
+                    self.card_ms = 0;
+                }
+                self.persist();
+            }
+            (Panel::Themes, Hit::Row(i) | Hit::RowRadio(i)) => {
+                if let Some(t) = self.store.themes.get(i) {
+                    self.store.settings.theme = t.id;
+                    self.persist();
+                }
+            }
+            (Panel::Themes, Hit::RowEdit(i)) => {
+                if let Some(t) = self.store.themes.get(i) {
+                    self.panel = Some(Panel::ThemeEditor(t.id));
+                }
+            }
+            (Panel::Themes, Hit::AddNew) => {
+                let id = self.store.add_theme("New theme");
+                self.store.settings.theme = id;
+                self.persist();
+                self.panel = Some(Panel::ThemeEditor(id));
+                self.start_edit(Field::ThemeName(id));
+            }
+            (Panel::ThemeEditor(id), Hit::EditorDelete) => {
+                if self.store.remove_theme(id) {
+                    self.persist();
+                    self.panel = Some(Panel::Themes);
+                } else {
+                    self.show_toast("The last theme cannot be deleted");
+                }
+            }
+            (Panel::ThemeEditor(id), Hit::EditorName) => self.start_edit(Field::ThemeName(id)),
+            (Panel::ThemeEditor(id), Hit::EditorRadio) => {
+                self.store.settings.theme = id;
+                self.persist();
+            }
+            (Panel::ThemeEditor(_), Hit::EditorBack) => self.panel = Some(Panel::Themes),
+            (Panel::ThemeEditor(id), Hit::EditorSwatch(slot)) => {
+                self.open_picker(ColorTarget::ThemeSlot(id, slot))
+            }
+            (Panel::SpecialMenu | Panel::HabitMenu, Hit::MenuTitle) => self.close_panel(),
+            (Panel::SpecialMenu | Panel::HabitMenu | Panel::Themes, Hit::RowHandle(i)) => {
+                let list = match p {
+                    Panel::SpecialMenu => List::Types,
+                    Panel::HabitMenu => List::Habits,
+                    _ => List::Themes,
+                };
+                let pitch = self
+                    .layout
+                    .d(if list == List::Themes { 101.8 } else { 100.5 });
+                self.drag = Some(Drag::Reorder {
+                    list,
+                    from: i,
+                    to: i,
+                    start_y: y,
+                    pitch,
+                    moved: false,
+                });
+                r.capture = Some(true);
+            }
+            (Panel::SpecialMenu, Hit::RowCheck(i)) => {
+                if let Some(t) = self.store.types.get_mut(i) {
+                    t.visible = !t.visible;
+                    self.persist();
+                }
+            }
+            (Panel::SpecialMenu, Hit::RowSwatch(i)) => {
+                if let Some(t) = self.store.types.get(i) {
+                    self.open_picker(ColorTarget::Type(t.id));
+                }
+            }
+            (Panel::SpecialMenu, Hit::RowDelete(i)) => {
+                if let Some(t) = self.store.types.get(i) {
+                    let (id, name) = (t.id, t.name.clone());
+                    self.store.remove_type(id);
+                    self.persist();
+                    self.show_toast(format!("Deleted {name}"));
+                }
+            }
+            (Panel::SpecialMenu, Hit::Row(i)) => {
+                if double {
+                    if let Some(t) = self.store.types.get(i) {
+                        self.start_edit(Field::TypeName(t.id));
+                    }
+                }
+            }
+            (Panel::SpecialMenu, Hit::AddNew) => {
+                let id = self.store.add_type("New type");
+                self.persist();
+                self.start_edit(Field::TypeName(id));
+            }
+            (Panel::HabitMenu, Hit::RowCheck(i)) => {
+                if let Some(h) = self.store.habits.get_mut(i) {
+                    h.visible = !h.visible;
+                    self.persist();
+                }
+            }
+            (Panel::HabitMenu, Hit::RowSwatch(i)) => {
+                if let Some(h) = self.store.habits.get(i) {
+                    self.open_picker(ColorTarget::Habit(h.id));
+                }
+            }
+            (Panel::HabitMenu, Hit::RowDelete(i)) => {
+                if let Some(h) = self.store.habits.get(i) {
+                    let (id, name) = (h.id, h.name.clone());
+                    self.store.remove_habit(id);
+                    self.persist();
+                    self.show_toast(format!("Deleted {name}"));
+                }
+            }
+            (Panel::HabitMenu, Hit::Row(i)) => {
+                if let Some(h) = self.store.habits.get(i) {
+                    let id = h.id;
+                    if double {
+                        self.start_edit(Field::HabitName(id));
+                    } else {
+                        self.store.settings.habit = id;
+                        self.persist();
+                    }
+                }
+            }
+            (Panel::HabitMenu, Hit::AddNew) => {
+                let id = self.store.add_habit("New habit");
+                self.store.settings.habit = id;
+                self.persist();
+                self.start_edit(Field::HabitName(id));
+            }
+            (Panel::UpdateChart, Hit::ChartClose) => self.close_panel(),
+            (Panel::UpdateChart, Hit::ChartMark(m)) => self.set_mark(Some(m), true),
+            (Panel::UpdateChart, Hit::ChartHabit) => self.cycle_habit(),
+            (Panel::EventForm(id), Hit::Check(c)) => self.form_check(id, c),
+            (Panel::EventForm(id), Hit::FormType(kind)) => {
+                self.store.update_event(id, |e| {
+                    e.kind = kind;
+                    e.color = None;
+                });
+                self.form_dirty = true;
+                self.persist();
+            }
+            (Panel::EventForm(id), Hit::FormColor) => self.open_picker(ColorTarget::Event(id)),
+            _ => {}
         }
+    }
+
+    fn form_check(&mut self, id: u64, c: FormCheck) {
+        match c {
+            FormCheck::Multiday => {
+                self.store.update_event(id, |e| {
+                    if e.is_multiday() {
+                        e.end_date = e.start_date;
+                        if e.end <= e.start {
+                            e.end = (e.start + 60).min(DAY_MINUTES);
+                        }
+                    } else {
+                        e.end_date = e.start_date.add_days(1);
+                    }
+                });
+            }
+            FormCheck::NoLocation => {
+                let has = self.store.event(id).is_some_and(|e| !e.location.is_empty());
+                if has {
+                    self.store.update_event(id, |e| e.location.clear());
+                } else {
+                    self.start_edit(Field::Location(id));
+                }
+            }
+            FormCheck::Notify => {
+                self.store.update_event(id, |e| e.notify = !e.notify);
+            }
+        }
+        self.form_dirty = true;
+        self.persist();
     }
 
     fn drag_to(&mut self, y: f32) {
         let Some(drag) = self.drag else {
             return;
         };
+        if let Drag::Reorder {
+            list,
+            from,
+            start_y,
+            pitch,
+            moved,
+            ..
+        } = drag
+        {
+            let len = match list {
+                List::Types => self.store.types.len(),
+                List::Habits => self.store.habits.len(),
+                List::Themes => self.store.themes.len(),
+            };
+            let delta = ((y - start_y) / pitch.max(1.0)).round() as i64;
+            let to = (from as i64 + delta).clamp(0, len.saturating_sub(1) as i64) as usize;
+            self.drag = Some(Drag::Reorder {
+                list,
+                from,
+                to,
+                start_y,
+                pitch,
+                moved: moved || (y - start_y).abs() > 3.0,
+            });
+            return;
+        }
         let g = self.day_geom();
         let m = self.y_to_min(&g, y);
         match drag {
@@ -830,7 +1304,10 @@ impl App {
                 let moved = moved || (y - start_y).abs() > 3.0;
                 if moved {
                     let start = snap_round(m - grab, 15.0).min(DAY_MINUTES - duration);
-                    self.store.set_times(id, start, start + duration);
+                    self.store.update_event(id, |e| {
+                        e.start = start;
+                        e.end = start + duration;
+                    });
                 }
                 self.drag = Some(Drag::Move {
                     id,
@@ -841,17 +1318,18 @@ impl App {
                 });
             }
             Drag::ResizeTop { id } => {
-                if let Some(end) = self.store.get(id).map(|e| e.end) {
+                if let Some(end) = self.store.event(id).map(|e| e.end) {
                     let start = snap_round(m, 15.0).min(end - MIN_DURATION);
-                    self.store.set_times(id, start, end);
+                    self.store.update_event(id, |e| e.start = start);
                 }
             }
             Drag::ResizeBottom { id } => {
-                if let Some(start) = self.store.get(id).map(|e| e.start) {
+                if let Some(start) = self.store.event(id).map(|e| e.start) {
                     let end = snap_round(m, 15.0).clamp(start + MIN_DURATION, DAY_MINUTES);
-                    self.store.set_times(id, start, end);
+                    self.store.update_event(id, |e| e.end = end);
                 }
             }
+            Drag::Reorder { .. } => {}
         }
     }
 
@@ -866,35 +1344,86 @@ impl App {
                 moved,
                 ..
             } => {
-                if moved {
-                    let start = anchor.min(current);
-                    let end = anchor.max(current).max(start + MIN_DURATION);
-                    self.create_event(start, end);
+                let (start, end, title_edit) = if moved {
+                    let s = anchor.min(current);
+                    (s, anchor.max(current).max(s + MIN_DURATION), true)
+                } else {
+                    // A click: one hour at the clicked hour.
+                    let s = (anchor / 60 * 60).min(DAY_MINUTES - 60);
+                    (s, s + 60, true)
+                };
+                let id = self.store.add_event(Event::new(self.selected, start, end));
+                self.persist();
+                self.open_form(id, true);
+                self.form_dirty = moved;
+                if title_edit {
+                    self.start_edit(Field::Title(id));
                 }
             }
-            Drag::Move { moved, .. } => {
+            Drag::Move { id, moved, .. } => {
                 if moved {
+                    if self.sel_event == Some(id)
+                        && matches!(self.panel, Some(Panel::EventForm(f)) if f == id)
+                    {
+                        self.form_dirty = true;
+                    }
                     self.persist();
                 }
             }
-            Drag::ResizeTop { .. } | Drag::ResizeBottom { .. } => self.persist(),
+            Drag::ResizeTop { .. } | Drag::ResizeBottom { .. } => {
+                self.form_dirty = true;
+                self.persist();
+            }
+            Drag::Reorder {
+                list,
+                from,
+                to,
+                moved,
+                ..
+            } => {
+                if moved && from != to {
+                    match list {
+                        List::Types => move_item(&mut self.store.types, from, to),
+                        List::Habits => move_item(&mut self.store.habits, from, to),
+                        List::Themes => move_item(&mut self.store.themes, from, to),
+                    }
+                    self.persist();
+                }
+            }
         }
     }
 
     fn wheel(&mut self, x: f32, y: f32, notches: f32) -> bool {
-        if self.panel.is_some() || !notches.is_finite() {
+        if self.picker.is_some() || !notches.is_finite() || self.drag.is_some() {
             return false;
         }
-        let over_timeline = self.view == View::Day && self.day_geom().timeline.contains(x, y);
-        if over_timeline {
-            self.scroll_by(-notches * 60.0);
-            if self.drag.is_some() {
-                self.drag_to(y);
+        if let Some(p) = self.panel {
+            if self.panel_rect().is_some_and(|r| r.contains(x, y)) {
+                let step = if notches > 0.0 { -1 } else { 1 };
+                match (p, self.hit(x, y)) {
+                    (Panel::EventForm(id), Hit::Field(f)) => {
+                        self.adjust_field(id, f, step);
+                        return true;
+                    }
+                    (Panel::SpecialMenu | Panel::HabitMenu | Panel::Themes, _) => {
+                        let len = match p {
+                            Panel::SpecialMenu => self.store.types.len(),
+                            Panel::HabitMenu => self.store.habits.len(),
+                            _ => self.store.themes.len(),
+                        };
+                        let next = (self.list_scroll as i64 + step)
+                            .clamp(0, len.saturating_sub(1) as i64)
+                            as usize;
+                        let changed = next != self.list_scroll;
+                        self.list_scroll = next;
+                        return changed;
+                    }
+                    _ => return false,
+                }
             }
-            return true;
-        }
-        if self.drag.is_some() {
-            return false;
+            if !matches!(p, Panel::EventForm(_)) {
+                return false;
+            }
         }
         self.wheel_acc += notches;
         let steps = self.wheel_acc.trunc();
@@ -902,21 +1431,58 @@ impl App {
             return false;
         }
         self.wheel_acc -= steps;
-        // Wheel up goes back in time.
-        self.step(-(steps as i32));
+        // Wheel down (negative notches) goes to the next day.
+        let n = -(steps as i64);
+        match self.view {
+            View::Year => self.select(self.selected.add_days(n)),
+            View::Day => self.change_day(n),
+        }
         true
+    }
+
+    /// Wheel over a form field: times by 15 minutes, dates by one day.
+    fn adjust_field(&mut self, id: u64, f: Field, step: i64) {
+        if self.edit.is_some() {
+            return;
+        }
+        let dm = step * 15;
+        self.store.update_event(id, |e| {
+            let add = |v: u16, max: u16| (v as i64 + dm).clamp(0, max as i64) as u16;
+            match f {
+                Field::StartTime(_) => {
+                    let len = if e.is_multiday() { 0 } else { e.end - e.start };
+                    e.start = add(e.start, DAY_MINUTES - MIN_DURATION);
+                    if !e.is_multiday() {
+                        e.end = (e.start + len).min(DAY_MINUTES);
+                    }
+                }
+                Field::EndTime(_) => e.end = add(e.end, DAY_MINUTES),
+                Field::NotifyAt(_) => e.notify_at = add(e.notify_at, DAY_MINUTES - 1),
+                Field::StartDate(_) => {
+                    let span = e.end_date.to_days() - e.start_date.to_days();
+                    e.start_date = e.start_date.add_days(step);
+                    e.end_date = e.start_date.add_days(span);
+                }
+                Field::EndDate(_) if e.is_multiday() || step > 0 => {
+                    e.end_date = e.end_date.add_days(step).max(e.start_date);
+                }
+                _ => {}
+            }
+        });
+        self.form_dirty = true;
+        self.persist();
     }
 
     fn key(&mut self, key: Key, mods: Mods) -> bool {
         if self.edit.is_some() {
             match key {
                 Key::Enter | Key::Tab => self.commit_edit(),
-                Key::Escape => self.cancel_edit(),
+                Key::Escape => self.edit = None,
                 _ => {
                     let Some(e) = self.edit.as_mut() else {
                         return false;
                     };
-                    let f = &mut e.field;
+                    let f = &mut e.buf;
                     match key {
                         Key::Backspace if mods.ctrl => {
                             f.backspace_word();
@@ -937,16 +1503,29 @@ impl App {
             }
             return true;
         }
-        if key == Key::Escape && self.panel.is_some() {
-            self.panel = None;
+        if key == Key::Escape {
+            if self.picker.take().is_some() {
+                return true;
+            }
+            if let Some(p) = self.panel {
+                match p {
+                    Panel::EventForm(_) => self.close_form(),
+                    Panel::ThemeEditor(_) => self.panel = Some(Panel::Themes),
+                    _ => self.close_panel(),
+                }
+                return true;
+            }
+        }
+        if key == Key::F5 {
+            self.reload();
             return true;
         }
         if mods.ctrl && key == Key::Char('N') {
-            self.panel = None;
+            self.close_panel();
             if self.view == View::Year {
                 self.open_day(self.selected);
             }
-            self.new_event();
+            self.new_event_now();
             return true;
         }
         match self.view {
@@ -955,10 +1534,21 @@ impl App {
                 Key::Right => self.select(self.selected.add_days(1)),
                 Key::Up => self.select(self.selected.add_months(-1)),
                 Key::Down => self.select(self.selected.add_months(1)),
-                Key::PageUp => self.step(-1),
-                Key::PageDown => self.step(1),
+                Key::PageUp => self.step_year(-1),
+                Key::PageDown => self.step_year(1),
                 Key::Home => self.go_today(),
-                Key::Enter => self.open_day(self.selected),
+                Key::Enter => match self.mode {
+                    Mode::Habit => self.open_panel(Panel::UpdateChart),
+                    _ => self.open_day(self.selected),
+                },
+                Key::Char('Y') if self.mode == Mode::Habit => self.set_mark(Some(Mark::Yes), false),
+                Key::Char('N') if self.mode == Mode::Habit => self.set_mark(Some(Mark::No), false),
+                Key::Char('S') if self.mode == Mode::Habit => {
+                    self.set_mark(Some(Mark::Sorta), false)
+                }
+                Key::Delete | Key::Backspace if self.mode == Mode::Habit => {
+                    self.set_mark(None, false)
+                }
                 _ => return false,
             },
             View::Day => match key {
@@ -971,17 +1561,13 @@ impl App {
                 }
                 Key::Left => self.change_day(-1),
                 Key::Right => self.change_day(1),
-                Key::Up => self.scroll_by(-60.0),
-                Key::Down => self.scroll_by(60.0),
-                Key::PageUp => self.scroll_by(-360.0),
-                Key::PageDown => self.scroll_by(360.0),
                 Key::Home => self.go_today(),
                 Key::Delete | Key::Backspace => match self.sel_event {
                     Some(id) => self.delete_event(id),
                     None => return false,
                 },
                 Key::Enter => match self.sel_event {
-                    Some(id) => self.start_edit(id, false),
+                    Some(id) => self.open_form(id, false),
                     None => return false,
                 },
                 _ => return false,
@@ -993,43 +1579,105 @@ impl App {
     // ----- actions -----
 
     fn select(&mut self, d: Date) {
+        if d != self.selected {
+            self.card_ms = self.now_ms;
+        }
         self.selected = d;
-        self.year = d.year;
     }
 
-    /// Chevron / wheel step: a year in the year view, a day in the day view.
-    fn step(&mut self, n: i32) {
-        match self.view {
-            View::Year => {
-                let y =
-                    (self.year as i64 + n as i64).clamp(MIN_YEAR as i64, MAX_YEAR as i64) as i32;
-                self.year = y;
-                self.selected = self.selected.with_year(y);
-            }
-            View::Day => self.change_day(n as i64),
+    fn step_year(&mut self, n: i32) {
+        let y =
+            (self.selected.year as i64 + n as i64).clamp(MIN_YEAR as i64, MAX_YEAR as i64) as i32;
+        self.select(self.selected.with_year(y));
+    }
+
+    fn set_mode(&mut self, m: Mode) {
+        self.commit_edit();
+        self.close_panel();
+        self.drag = None;
+        self.view = View::Year;
+        self.sel_event = None;
+        if m == Mode::Home && self.mode == Mode::Home {
+            self.select(self.today);
         }
+        if m != self.mode {
+            self.card_ms = self.now_ms;
+        }
+        self.mode = m;
     }
 
     fn go_today(&mut self) {
-        self.commit_edit();
-        self.drag = None;
-        self.panel = None;
-        self.view = View::Year;
-        self.sel_event = None;
+        self.set_mode(Mode::Home);
         self.select(self.today);
+    }
+
+    fn press_button(&mut self, i: usize) {
+        match i {
+            0 => match self.mode {
+                Mode::Home => self.toggle_panel(Panel::Notifications),
+                Mode::Special => self.special_add_edit(),
+                Mode::Habit => self.toggle_panel(Panel::UpdateChart),
+            },
+            1 => {
+                if matches!(self.panel, Some(Panel::Themes | Panel::ThemeEditor(_))) {
+                    self.close_panel();
+                } else {
+                    self.open_panel(Panel::Themes);
+                }
+            }
+            _ => self.toggle_panel(Panel::Settings),
+        }
+    }
+
+    fn toggle_menu(&mut self) {
+        let p = if self.mode == Mode::Habit {
+            Panel::HabitMenu
+        } else {
+            Panel::SpecialMenu
+        };
+        self.toggle_panel(p);
+    }
+
+    fn toggle_panel(&mut self, p: Panel) {
+        if self.panel == Some(p) {
+            self.close_panel();
+        } else {
+            self.open_panel(p);
+        }
+    }
+
+    fn open_panel(&mut self, p: Panel) {
+        self.commit_edit();
+        if matches!(self.panel, Some(Panel::EventForm(_))) {
+            self.close_form();
+        }
+        self.picker = None;
+        self.panel = Some(p);
+        self.panel_ms = self.now_ms;
+        self.list_scroll = 0;
+    }
+
+    fn close_panel(&mut self) {
+        if matches!(self.panel, Some(Panel::EventForm(_))) {
+            self.close_form();
+            return;
+        }
+        self.commit_edit();
+        self.picker = None;
+        self.panel = None;
     }
 
     fn open_day(&mut self, d: Date) {
         self.commit_edit();
-        self.panel = None;
+        self.close_panel();
         self.view = View::Day;
         self.select(d);
         self.sel_event = None;
-        self.scroll = self.default_scroll(d);
     }
 
     fn back_to_year(&mut self) {
         self.commit_edit();
+        self.close_panel();
         self.drag = None;
         self.view = View::Year;
         self.sel_event = None;
@@ -1037,202 +1685,193 @@ impl App {
 
     fn change_day(&mut self, n: i64) {
         self.commit_edit();
+        self.close_panel();
         self.drag = None;
-        let d = self.selected.add_days(n);
-        self.select(d);
+        self.select(self.selected.add_days(n));
         self.sel_event = None;
-        self.scroll = self.default_scroll(d);
     }
 
-    fn default_scroll(&self, d: Date) -> f32 {
-        let m = match self.store.events_on(d).first() {
-            Some(e) => e.start as f32 - 60.0,
-            None if d == self.today => self.now_min as f32 - 120.0,
-            None => 7.0 * 60.0,
-        };
-        ((m / 60.0).floor() * 60.0).clamp(0.0, self.max_scroll())
-    }
-
-    fn scroll_by(&mut self, minutes: f32) {
-        self.scroll = (self.scroll + minutes).clamp(0.0, self.max_scroll());
-    }
-
-    fn ensure_visible(&mut self, start: u16, end: u16) {
-        let span = VISIBLE_HOURS * 60.0;
-        let (s, e) = (start as f32, end as f32);
-        if s < self.scroll {
-            self.scroll = s - 30.0;
-        } else if e > self.scroll + span {
-            self.scroll = (e - span + 30.0).min(s - 30.0);
-        }
-        self.scroll = self.scroll.clamp(0.0, self.max_scroll());
-    }
-
-    fn toggle_panel(&mut self, i: usize) {
+    fn open_picker(&mut self, target: ColorTarget) {
         self.commit_edit();
-        let p = Panel::from_index(i);
-        self.panel = if self.panel == Some(p) { None } else { Some(p) };
+        let anchor = match self.mouse {
+            Some((x, y)) => Rect::xywh(x, y, 1.0, 1.0),
+            None => Rect::xywh(self.layout.w / 2.0, self.layout.h / 2.0, 1.0, 1.0),
+        };
+        self.picker = Some((target, anchor));
     }
 
-    fn activate_panel_row(&mut self, i: usize) {
-        let Some(pg) = self.panel_geom() else {
-            return;
-        };
-        let Some(&(_, kind)) = pg.rows.get(i) else {
-            return;
-        };
-        match kind {
-            PanelRow::Upcoming { id, date } => {
-                self.open_day(date);
-                self.sel_event = Some(id);
-                if let Some((s, e)) = self.store.get(id).map(|e| (e.start, e.end)) {
-                    self.ensure_visible(s, e);
-                }
-            }
-            PanelRow::Empty => {}
-            PanelRow::Theme(t) => {
-                self.store.settings.theme = t.min(THEMES.len() - 1);
-                self.persist();
-            }
-            PanelRow::Toggle(t) => {
-                let s = &mut self.store.settings;
-                match t {
-                    0 => s.clock24 = !s.clock24,
-                    1 => s.shade_weekends = !s.shade_weekends,
-                    _ => s.show_counter = !s.show_counter,
-                }
-                self.persist();
-            }
+    fn color_of(&self, t: ColorTarget) -> Option<Rgb> {
+        match t {
+            ColorTarget::Type(id) => self.store.type_index(id).map(|i| self.store.types[i].color),
+            ColorTarget::Habit(id) => self
+                .store
+                .habit_index(id)
+                .map(|i| self.store.habits[i].color),
+            ColorTarget::ThemeSlot(id, s) => self
+                .store
+                .theme_index(id)
+                .map(|i| self.store.themes[i].colors[s.min(5)]),
+            ColorTarget::Event(id) => self.store.event(id).map(|e| self.store.event_color(e)),
         }
     }
 
-    fn toggle_star(&mut self) {
-        let on = self.store.toggle_star(self.selected);
+    fn set_color(&mut self, t: ColorTarget, c: Rgb) {
+        let c = c & 0xFF_FFFF;
+        match t {
+            ColorTarget::Type(id) => {
+                if let Some(i) = self.store.type_index(id) {
+                    self.store.types[i].color = c;
+                }
+            }
+            ColorTarget::Habit(id) => {
+                if let Some(i) = self.store.habit_index(id) {
+                    self.store.habits[i].color = c;
+                }
+            }
+            ColorTarget::ThemeSlot(id, s) => {
+                if let Some(i) = self.store.theme_index(id) {
+                    self.store.themes[i].colors[s.min(5)] = c;
+                }
+            }
+            ColorTarget::Event(id) => {
+                self.store.update_event(id, |e| {
+                    e.color = Some(c);
+                    e.kind = None;
+                });
+                self.form_dirty = true;
+            }
+        }
         self.persist();
-        let label = format!("{} {}", self.selected.short_label(), self.selected.year);
-        self.show_toast(if on {
-            format!("Starred {label}")
+    }
+
+    // ----- habits -----
+
+    /// The habit that "Update chart" and Y/N/S change.
+    pub fn active_habit(&self) -> Option<u32> {
+        let s = self.store.settings.habit;
+        if self.store.habit_index(s).is_some() {
+            Some(s)
         } else {
-            format!("Star removed from {label}")
-        });
+            self.store.habits.first().map(|h| h.id)
+        }
     }
 
-    fn reload(&mut self) {
-        self.commit_edit();
-        self.drag = None;
-        if self.store.path().is_none() {
-            self.show_toast("No data file to reload");
+    fn cycle_habit(&mut self) {
+        let n = self.store.habits.len();
+        if n == 0 {
             return;
         }
-        match self.store.reload() {
-            Ok(()) => {
-                if self
-                    .sel_event
-                    .is_some_and(|id| self.store.get(id).is_none())
-                {
-                    self.sel_event = None;
-                }
-                self.show_toast("Reloaded");
+        let cur = self
+            .active_habit()
+            .and_then(|h| self.store.habit_index(h))
+            .unwrap_or(0);
+        self.store.settings.habit = self.store.habits[(cur + 1) % n].id;
+        self.persist();
+    }
+
+    /// Sets the active habit's mark on the selected day. From the chart
+    /// dialog, choosing the current mark again clears it.
+    fn set_mark(&mut self, m: Option<Mark>, toggle: bool) {
+        let Some(h) = self.active_habit() else {
+            self.show_toast("Add a habit first");
+            return;
+        };
+        let cur = self.store.mark(h, self.selected);
+        let next = if toggle && cur == m { None } else { m };
+        self.store.set_mark(h, self.selected, next);
+        self.persist();
+    }
+
+    // ----- events -----
+
+    fn special_add_edit(&mut self) {
+        let day = self.selected;
+        let existing = self
+            .store
+            .events_on(day)
+            .into_iter()
+            .find(|e| {
+                e.kind.is_some_and(|k| {
+                    self.store
+                        .type_index(k)
+                        .is_some_and(|i| self.store.types[i].visible)
+                })
+            })
+            .map(|e| e.id);
+        match existing {
+            Some(id) => self.open_form(id, false),
+            None => {
+                let id = self.store.add_event(Event::new(day, 0, DAY_MINUTES));
+                self.persist();
+                self.open_form(id, true);
+                self.start_edit(Field::Title(id));
             }
-            Err(e) => self.show_toast(format!("Could not reload: {e}")),
         }
     }
 
-    fn new_event(&mut self) {
-        if self.view != View::Day {
-            return;
-        }
+    fn new_event_now(&mut self) {
         let start = if self.selected == self.today {
             (snap_down(self.now_min as f32, 60.0) + 60).min(DAY_MINUTES - 60)
         } else {
             9 * 60
         };
-        self.create_event(start, start + 60);
-    }
-
-    fn create_event(&mut self, start: u16, end: u16) {
-        let id = self.store.add(self.selected, start, end, "");
+        let id = self
+            .store
+            .add_event(Event::new(self.selected, start, start + 60));
         self.persist();
-        self.ensure_visible(start, end);
-        self.start_edit(id, true);
+        self.open_form(id, true);
+        self.start_edit(Field::Title(id));
     }
 
-    fn start_edit(&mut self, id: u64, is_new: bool) {
+    fn open_form(&mut self, id: u64, is_new: bool) {
+        if self.store.event(id).is_none() {
+            return;
+        }
         self.commit_edit();
-        let Some(title) = self.store.get(id).map(|e| e.title.clone()) else {
-            return;
-        };
+        if let Some(Panel::EventForm(old)) = self.panel {
+            if old != id {
+                self.close_form();
+            }
+        }
+        if self.panel != Some(Panel::EventForm(id)) {
+            self.panel = Some(Panel::EventForm(id));
+            self.panel_ms = self.now_ms;
+            self.form_new = is_new;
+            self.form_dirty = false;
+        }
+        self.picker = None;
         self.sel_event = Some(id);
-        self.edit = Some(Edit {
-            id,
-            field: TextEdit::new(&title),
-            is_new,
-        });
     }
 
-    fn place_caret(&mut self, id: u64, x: f32) {
-        let g = self.day_geom();
-        let Some(r) = self
-            .event_rects(&g)
-            .into_iter()
-            .find(|(i, _)| *i == id)
-            .map(|(_, r)| r)
-        else {
-            return;
-        };
-        let Some(e) = self.edit.as_ref() else {
-            return;
-        };
-        let size = render::event_title_size(&self.layout);
-        let offset = render::edit_scroll(
-            &self.text,
-            &e.field,
-            size,
-            render::edit_width(&self.layout, r),
-        );
-        let x0 = r.x0 + self.layout.d(16.0);
-        let idx = self.text.index_at(&e.field.text, size, x - x0 + offset);
-        if let Some(e) = self.edit.as_mut() {
-            e.field.set_caret(idx);
-        }
-    }
-
-    fn commit_edit(&mut self) {
-        let Some(e) = self.edit.take() else {
-            return;
-        };
-        let typed = e.field.text.trim();
-        let title = if !typed.is_empty() {
-            typed.to_string()
-        } else if e.is_new {
-            "New event".to_string()
-        } else {
-            match self.store.get(e.id) {
-                Some(ev) => ev.title.clone(),
-                None => return,
+    /// Closes the event form. A new event that was never touched is removed.
+    fn close_form(&mut self) {
+        self.commit_edit();
+        self.picker = None;
+        if let Some(Panel::EventForm(id)) = self.panel.take() {
+            let untouched = self.store.event(id).is_some_and(|e| e.title.is_empty());
+            if self.form_new && !self.form_dirty && untouched {
+                self.store.remove_event(id);
+                if self.sel_event == Some(id) {
+                    self.sel_event = None;
+                }
+                self.persist();
             }
-        };
-        if self.store.set_title(e.id, &title) {
-            self.persist();
         }
-    }
-
-    fn cancel_edit(&mut self) {
-        let Some(e) = self.edit.take() else {
-            return;
-        };
-        if e.is_new {
-            self.store.remove(e.id);
-            if self.sel_event == Some(e.id) {
-                self.sel_event = None;
-            }
-            self.persist();
-        }
+        self.form_new = false;
+        self.form_dirty = false;
     }
 
     fn delete_event(&mut self, id: u64) {
-        if self.edit.as_ref().is_some_and(|e| e.id == id) {
+        if self
+            .edit
+            .as_ref()
+            .is_some_and(|e| field_event(e.field) == Some(id))
+        {
             self.edit = None;
+        }
+        if self.panel == Some(Panel::EventForm(id)) {
+            self.panel = None;
+            self.picker = None;
         }
         if let Some(
             Drag::Move { id: d, .. } | Drag::ResizeTop { id: d } | Drag::ResizeBottom { id: d },
@@ -1242,7 +1881,7 @@ impl App {
                 self.drag = None;
             }
         }
-        if self.store.remove(id).is_some() {
+        if self.store.remove_event(id).is_some() {
             self.persist();
             self.show_toast("Event deleted");
         }
@@ -1251,11 +1890,216 @@ impl App {
         }
     }
 
+    fn reload(&mut self) {
+        self.commit_edit();
+        self.drag = None;
+        self.picker = None;
+        self.panel = None;
+        if self.store.path().is_none() {
+            self.show_toast("No data file to reload");
+            return;
+        }
+        match self.store.reload() {
+            Ok(()) => {
+                if self
+                    .sel_event
+                    .is_some_and(|id| self.store.event(id).is_none())
+                {
+                    self.sel_event = None;
+                }
+                self.show_toast("Reloaded");
+            }
+            Err(e) => self.show_toast(format!("Could not reload: {e}")),
+        }
+    }
+
     fn persist(&mut self) {
         if let Err(e) = self.store.save() {
             self.show_toast(format!("Could not save: {e}"));
         }
     }
+
+    // ----- text fields -----
+
+    /// The current text of a field (shown when it is not being edited).
+    pub fn field_value(&self, f: Field) -> String {
+        let m = self.store.settings.military;
+        let ev = |id: u64| self.store.event(id);
+        match f {
+            Field::TypeName(id) => self
+                .store
+                .type_index(id)
+                .map(|i| self.store.types[i].name.clone()),
+            Field::HabitName(id) => self
+                .store
+                .habit_index(id)
+                .map(|i| self.store.habits[i].name.clone()),
+            Field::ThemeName(id) => self
+                .store
+                .theme_index(id)
+                .map(|i| self.store.themes[i].name.clone()),
+            Field::Hex(t) => self.color_of(t).map(hex),
+            Field::Title(id) => ev(id).map(|e| e.title.clone()),
+            Field::Location(id) => ev(id).map(|e| e.location.clone()),
+            Field::StartTime(id) => ev(id).map(|e| format_time(e.start, m)),
+            Field::EndTime(id) => ev(id).map(|e| format_time(e.end, m)),
+            Field::StartDate(id) => ev(id).map(|e| format_mdy_short(e.start_date)),
+            Field::EndDate(id) => ev(id).map(|e| format_mdy_short(e.end_date)),
+            Field::NotifyAt(id) => ev(id).map(|e| format_time(e.notify_at, m)),
+        }
+        .unwrap_or_default()
+    }
+
+    /// (shown text, caret char index) of a field.
+    pub fn field_display(&self, f: Field) -> (String, Option<usize>) {
+        match &self.edit {
+            Some(e) if e.field == f => (e.buf.text.clone(), Some(e.buf.caret)),
+            _ => (self.field_value(f), None),
+        }
+    }
+
+    fn start_edit(&mut self, f: Field) {
+        if self.edit.as_ref().is_some_and(|e| e.field == f) {
+            return;
+        }
+        self.commit_edit();
+        let value = self.field_value(f);
+        self.edit = Some(Edit {
+            field: f,
+            buf: TextEdit::new(&value),
+        });
+    }
+
+    fn commit_edit_quiet(&mut self) {
+        self.edit = None;
+    }
+
+    /// Applies the edited text. Bad input shows a message and keeps the old value.
+    fn commit_edit(&mut self) {
+        let Some(Edit { field, buf }) = self.edit.take() else {
+            return;
+        };
+        let text = buf.text.trim().to_string();
+        let name = |t: &str, fallback: &str| {
+            if t.is_empty() {
+                fallback.to_string()
+            } else {
+                t.to_string()
+            }
+        };
+        let mut ok = true;
+        match field {
+            Field::TypeName(id) => {
+                if let Some(i) = self.store.type_index(id) {
+                    let old = self.store.types[i].name.clone();
+                    self.store.types[i].name = crate::store::clean_text(&name(&text, &old));
+                }
+            }
+            Field::HabitName(id) => {
+                if let Some(i) = self.store.habit_index(id) {
+                    let old = self.store.habits[i].name.clone();
+                    self.store.habits[i].name = crate::store::clean_text(&name(&text, &old));
+                }
+            }
+            Field::ThemeName(id) => {
+                if let Some(i) = self.store.theme_index(id) {
+                    let old = self.store.themes[i].name.clone();
+                    self.store.themes[i].name = crate::store::clean_text(&name(&text, &old));
+                }
+            }
+            Field::Hex(t) => match parse_hex(&text) {
+                Some(c) => {
+                    self.set_color(t, c);
+                    return;
+                }
+                None => {
+                    ok = false;
+                    self.show_toast("Use a color like #B88C8C");
+                }
+            },
+            Field::Title(id) => {
+                self.store.update_event(id, |e| e.title = text.clone());
+                if !text.is_empty() {
+                    self.form_dirty = true;
+                }
+            }
+            Field::Location(id) => {
+                self.store.update_event(id, |e| e.location = text.clone());
+                self.form_dirty = true;
+            }
+            Field::StartTime(id) | Field::EndTime(id) | Field::NotifyAt(id) => {
+                match parse_time(&text) {
+                    Some(t) => {
+                        self.store.update_event(id, |e| match field {
+                            Field::StartTime(_) => {
+                                e.start = t;
+                                if !e.is_multiday() && e.end <= t {
+                                    e.end = (t + 60).min(DAY_MINUTES);
+                                }
+                            }
+                            Field::EndTime(_) => {
+                                let end = if t == 0 { DAY_MINUTES } else { t };
+                                if !e.is_multiday() && end <= e.start {
+                                    let (s, en) = clamp_range(e.start, end);
+                                    e.start = s;
+                                    e.end = en;
+                                } else {
+                                    e.end = end;
+                                }
+                            }
+                            _ => e.notify_at = t,
+                        });
+                        self.form_dirty = true;
+                    }
+                    None => {
+                        ok = false;
+                        self.show_toast("Use a time like 09:30 or 9:30PM");
+                    }
+                }
+            }
+            Field::StartDate(id) | Field::EndDate(id) => match parse_date(&text) {
+                Some(d) => {
+                    self.store.update_event(id, |e| {
+                        if let Field::StartDate(_) = field {
+                            let span = e.end_date.to_days() - e.start_date.to_days();
+                            e.start_date = d;
+                            e.end_date = d.add_days(span);
+                        } else {
+                            e.end_date = d.max(e.start_date);
+                        }
+                    });
+                    self.form_dirty = true;
+                }
+                None => {
+                    ok = false;
+                    self.show_toast("Use a date like 6/16/27");
+                }
+            },
+        }
+        if ok {
+            self.persist();
+        }
+    }
+}
+
+/// The event a field belongs to, if any.
+fn field_event(f: Field) -> Option<u64> {
+    match f {
+        Field::Title(id)
+        | Field::Location(id)
+        | Field::StartTime(id)
+        | Field::EndTime(id)
+        | Field::StartDate(id)
+        | Field::EndDate(id)
+        | Field::NotifyAt(id)
+        | Field::Hex(ColorTarget::Event(id)) => Some(id),
+        _ => None,
+    }
+}
+
+/// "6/16/2027" (Update chart dialog).
+pub fn long_date(d: Date) -> String {
+    format_mdy_long(d)
 }
 
 #[cfg(test)]

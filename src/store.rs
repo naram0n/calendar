@@ -1,69 +1,292 @@
-//! Events, starred days and settings, saved as one UTF-8 text file.
-//!
-//! File format (one record per line, unknown lines are kept out):
-//!
-//! ```text
-//! yearview 1
-//! set theme gray
-//! set clock24 1
-//! star 2027-01-05
-//! event 2027-01-05 540 630 Dentist\tappointment
-//! ```
-//!
-//! Times are minutes after midnight. Titles escape `\\`, `\n`, `\r`, `\t`.
+//! Events, special-day types, habits, themes and settings, saved as one
+//! UTF-8 text file (`yearview 2` format, see [`Store::serialize`]).
+//! Version 1 files (Year View 0.1) load and are upgraded on the next save.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::date::Date;
-use crate::theme::{theme_index, THEMES};
+use crate::holidays::federal_holiday;
+use crate::theme::{default_themes, hex, parse_hex, Rgb, Theme, DEFAULT_EVENT_COLOR};
 
 pub const DAY_MINUTES: u16 = 1440;
 pub const MIN_DURATION: u16 = 15;
-pub const MAX_TITLE_CHARS: usize = 200;
+pub const MAX_TEXT_CHARS: usize = 200;
+/// Longest multi-day event, in days.
+pub const MAX_SPAN_DAYS: i64 = 366;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Event {
     pub id: u64,
-    pub date: Date,
-    /// Minutes after midnight, `start < end <= 1440`.
+    pub start_date: Date,
+    /// Same as `start_date` for a one-day event.
+    pub end_date: Date,
+    /// Minutes after midnight on `start_date`.
     pub start: u16,
+    /// Minutes after midnight on `end_date` (1..=1440).
     pub end: u16,
     pub title: String,
+    /// Empty: no location.
+    pub location: String,
+    pub notify: bool,
+    /// Notification time, minutes after midnight on `start_date`.
+    pub notify_at: u16,
+    /// Own color. `None`: use the type color, or the default color.
+    pub color: Option<Rgb>,
+    /// Special-day type id.
+    pub kind: Option<u32>,
+}
+
+impl Event {
+    /// A one-day event with default fields.
+    pub fn new(date: Date, start: u16, end: u16) -> Event {
+        Event {
+            id: 0,
+            start_date: date,
+            end_date: date,
+            start,
+            end,
+            title: String::new(),
+            location: String::new(),
+            notify: false,
+            notify_at: start,
+            color: None,
+            kind: None,
+        }
+    }
+
+    pub fn is_multiday(&self) -> bool {
+        self.end_date > self.start_date
+    }
+
+    pub fn covers(&self, d: Date) -> bool {
+        self.start_date <= d && d <= self.end_date
+    }
+
+    /// The minutes of `d` that this event takes, if any.
+    pub fn segment_on(&self, d: Date) -> Option<(u16, u16)> {
+        if !self.covers(d) {
+            return None;
+        }
+        let s = if d == self.start_date { self.start } else { 0 };
+        let e = if d == self.end_date {
+            self.end
+        } else {
+            DAY_MINUTES
+        };
+        Some((s, e.max(s + 1)))
+    }
+
+    /// Makes every field valid (dates in order, times in range, text clean).
+    pub fn normalize(&mut self) {
+        if self.end_date < self.start_date {
+            std::mem::swap(&mut self.start_date, &mut self.end_date);
+        }
+        if self.end_date.to_days() - self.start_date.to_days() > MAX_SPAN_DAYS {
+            self.end_date = self.start_date.add_days(MAX_SPAN_DAYS);
+        }
+        self.start = self.start.min(DAY_MINUTES - 1);
+        self.end = self.end.clamp(1, DAY_MINUTES);
+        if !self.is_multiday() {
+            let (s, e) = clamp_range(self.start, self.end);
+            self.start = s;
+            self.end = e;
+        }
+        self.notify_at = self.notify_at.min(DAY_MINUTES - 1);
+        self.title = clean_text(&self.title);
+        self.location = clean_text(&self.location);
+        self.color = self.color.map(|c| c & 0xFF_FFFF);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rule {
+    /// Days with events of this type.
+    User,
+    /// Saturdays and Sundays.
+    Weekends,
+    /// US federal holidays, plus days with events of this type.
+    FederalHolidays,
+}
+
+impl Rule {
+    fn id(self) -> &'static str {
+        match self {
+            Rule::User => "user",
+            Rule::Weekends => "weekends",
+            Rule::FederalHolidays => "federal",
+        }
+    }
+    fn parse(s: &str) -> Rule {
+        match s {
+            "weekends" => Rule::Weekends,
+            "federal" => Rule::FederalHolidays,
+            _ => Rule::User,
+        }
+    }
+    /// Events can have this type.
+    pub fn assignable(self) -> bool {
+        self != Rule::Weekends
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpecialType {
+    pub id: u32,
+    pub name: String,
+    pub color: Rgb,
+    pub visible: bool,
+    pub rule: Rule,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Habit {
+    pub id: u32,
+    pub name: String,
+    pub color: Rgb,
+    pub visible: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    Yes,
+    No,
+    Sorta,
+}
+
+impl Mark {
+    fn code(self) -> &'static str {
+        match self {
+            Mark::Yes => "y",
+            Mark::No => "n",
+            Mark::Sorta => "s",
+        }
+    }
+    fn parse(s: &str) -> Option<Mark> {
+        match s {
+            "y" => Some(Mark::Yes),
+            "n" => Some(Mark::No),
+            "s" => Some(Mark::Sorta),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
-    pub theme: usize,
-    pub clock24: bool,
+    /// Show the day counter (167/365) in place of the clock.
+    pub day_counter: bool,
+    /// 24-hour clock.
+    pub military: bool,
     pub shade_weekends: bool,
-    pub show_counter: bool,
+    pub close_to_tray: bool,
+    pub no_animations: bool,
+    pub notifications: bool,
+    /// Active theme id.
+    pub theme: u32,
+    /// Habit that "Update chart" and the Y/N/S keys change.
+    pub habit: u32,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            theme: 0,
-            clock24: true,
+            day_counter: false,
+            military: false,
             shade_weekends: true,
-            show_counter: true,
+            close_to_tray: false,
+            no_animations: false,
+            notifications: true,
+            theme: 1,
+            habit: 1,
         }
     }
 }
 
-#[derive(Default, Debug)]
+pub const SETTING_LABELS: [&str; 6] = [
+    "Day counter",
+    "Military time",
+    "Shade weekends",
+    "Close to tray",
+    "Remove animations",
+    "Notifications",
+];
+
+impl Settings {
+    pub fn flag(&self, i: usize) -> bool {
+        match i {
+            0 => self.day_counter,
+            1 => self.military,
+            2 => self.shade_weekends,
+            3 => self.close_to_tray,
+            4 => self.no_animations,
+            _ => self.notifications,
+        }
+    }
+    pub fn toggle(&mut self, i: usize) {
+        match i {
+            0 => self.day_counter = !self.day_counter,
+            1 => self.military = !self.military,
+            2 => self.shade_weekends = !self.shade_weekends,
+            3 => self.close_to_tray = !self.close_to_tray,
+            4 => self.no_animations = !self.no_animations,
+            _ => self.notifications = !self.notifications,
+        }
+    }
+}
+
+pub fn default_types() -> Vec<SpecialType> {
+    let t = |id, name: &str, color, rule| SpecialType {
+        id,
+        name: name.to_string(),
+        color,
+        visible: true,
+        rule,
+    };
+    vec![
+        t(1, "Federal Holiday", 0xB88C8C, Rule::FederalHolidays),
+        t(2, "Birthdays", 0x6590A6, Rule::User),
+        t(3, "Weekends", 0x989898, Rule::Weekends),
+        t(4, "Bills & Due Dates", 0x9C65A6, Rule::User),
+        t(5, "Events", 0xFFFFFF, Rule::User),
+        t(6, "Pseudo-holiday", 0xCED164, Rule::User),
+        t(7, "Tournaments", 0xCC3FBC, Rule::User),
+        t(8, "World Holidays", 0x344AC2, Rule::User),
+    ]
+}
+
+pub fn default_habits() -> Vec<Habit> {
+    vec![Habit {
+        id: 1,
+        name: "Habit".to_string(),
+        color: 0xB88C8C,
+        visible: true,
+    }]
+}
+
+#[derive(Debug)]
 pub struct Store {
-    /// Sorted by (date, start, end, id).
+    /// Sorted by (start_date, start, id).
     events: Vec<Event>,
-    pub stars: BTreeSet<Date>,
+    pub types: Vec<SpecialType>,
+    pub habits: Vec<Habit>,
+    pub marks: BTreeMap<(u32, Date), Mark>,
+    pub themes: Vec<Theme>,
     pub settings: Settings,
-    next_id: u64,
+    next_event: u64,
+    next_item: u32,
     path: Option<PathBuf>,
 }
 
-fn escape(s: &str) -> String {
+impl Default for Store {
+    fn default() -> Self {
+        Store::in_memory()
+    }
+}
+
+fn escape(s: &str, space: bool) -> String {
     let mut o = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -71,6 +294,7 @@ fn escape(s: &str) -> String {
             '\n' => o.push_str("\\n"),
             '\r' => o.push_str("\\r"),
             '\t' => o.push_str("\\t"),
+            ' ' if space => o.push_str("\\s"),
             c => o.push(c),
         }
     }
@@ -86,6 +310,7 @@ fn unescape(s: &str) -> String {
                 Some('n') => o.push('\n'),
                 Some('r') => o.push('\r'),
                 Some('t') => o.push('\t'),
+                Some('s') => o.push(' '),
                 Some('\\') => o.push('\\'),
                 Some(other) => {
                     o.push('\\');
@@ -100,14 +325,21 @@ fn unescape(s: &str) -> String {
     o
 }
 
-/// Removes control characters and limits the length of a title.
-pub fn clean_title(s: &str) -> String {
+/// Removes control characters and limits the length.
+pub fn clean_text(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
-        .take(MAX_TITLE_CHARS)
+        .take(MAX_TEXT_CHARS)
         .collect::<String>()
         .trim()
         .to_string()
+}
+
+/// Makes `start < end <= 1440` with at least `MIN_DURATION` minutes.
+pub fn clamp_range(start: u16, end: u16) -> (u16, u16) {
+    let start = start.min(DAY_MINUTES - MIN_DURATION);
+    let end = end.clamp(start + MIN_DURATION, DAY_MINUTES);
+    (start, end)
 }
 
 /// Default data file: `%APPDATA%\YearView\yearview.txt` on Windows,
@@ -124,16 +356,33 @@ pub fn default_path() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".local/share/yearview/yearview.txt"))
 }
 
+/// Moves item `from` to index `to` (both clamped).
+pub fn move_item<T>(v: &mut Vec<T>, from: usize, to: usize) {
+    if from >= v.len() {
+        return;
+    }
+    let item = v.remove(from);
+    let to = to.min(v.len());
+    v.insert(to, item);
+}
+
 impl Store {
-    /// An empty store that never touches the disk.
+    /// A store with the default themes, types and habit, never saved.
     pub fn in_memory() -> Store {
         Store {
-            next_id: 1,
-            ..Store::default()
+            events: Vec::new(),
+            types: default_types(),
+            habits: default_habits(),
+            marks: BTreeMap::new(),
+            themes: default_themes(),
+            settings: Settings::default(),
+            next_event: 1,
+            next_item: 100,
+            path: None,
         }
     }
 
-    /// Loads from `path`. A missing file gives an empty store.
+    /// Loads from `path`. A missing file gives the defaults.
     pub fn open(path: PathBuf) -> io::Result<Store> {
         let mut store = Store::in_memory();
         match fs::read(&path) {
@@ -154,79 +403,251 @@ impl Store {
         let Some(path) = self.path.clone() else {
             return Ok(());
         };
-        let fresh = Store::open(path)?;
-        *self = fresh;
+        *self = Store::open(path)?;
         Ok(())
     }
 
+    fn take_item_id(&mut self) -> u32 {
+        let id = self.next_item;
+        self.next_item += 1;
+        id
+    }
+
     pub fn parse(&mut self, text: &str) {
+        let mut version = 1;
+        let mut themes: Vec<Theme> = Vec::new();
+        let mut types: Vec<SpecialType> = Vec::new();
+        let mut habits: Vec<Habit> = Vec::new();
+        let mut v1_theme: Option<&str> = None;
         self.events.clear();
-        self.stars.clear();
+        self.marks.clear();
         self.settings = Settings::default();
+        let mut max_item = 0u32;
+        let mut max_event = 0u64;
+        let mut event_ids: std::collections::HashSet<u64> = Default::default();
+        let mut pending_events: Vec<Event> = Vec::new();
+
         for line in text.lines() {
             let line = line.trim_end_matches('\r');
             let (kind, rest) = line.split_once(' ').unwrap_or((line, ""));
             match kind {
+                "yearview" => version = rest.trim().parse().unwrap_or(1),
                 "set" => {
                     let (k, v) = rest.split_once(' ').unwrap_or((rest, ""));
-                    let flag = v.trim() == "1";
+                    let v = v.trim();
+                    let flag = v == "1";
+                    let s = &mut self.settings;
                     match k {
-                        "theme" => self.settings.theme = theme_index(v.trim()),
-                        "clock24" => self.settings.clock24 = flag,
-                        "shade_weekends" => self.settings.shade_weekends = flag,
-                        "show_counter" => self.settings.show_counter = flag,
+                        "day_counter" => s.day_counter = flag,
+                        "military" | "clock24" => s.military = flag,
+                        "shade_weekends" => s.shade_weekends = flag,
+                        "close_to_tray" => s.close_to_tray = flag,
+                        "no_animations" => s.no_animations = flag,
+                        "notifications" => s.notifications = flag,
+                        "habit" => s.habit = v.parse().unwrap_or(1),
+                        "theme" => match v.parse::<u32>() {
+                            Ok(id) => s.theme = id,
+                            Err(_) => {
+                                v1_theme = Some(match v {
+                                    "light" => "light",
+                                    "dark" => "dark",
+                                    _ => "gray",
+                                })
+                            }
+                        },
                         _ => {}
                     }
                 }
-                "star" => {
-                    if let Some(d) = Date::parse_iso(rest) {
-                        self.stars.insert(d);
+                "theme" => {
+                    let f: Vec<&str> = rest.splitn(8, ' ').collect();
+                    if f.len() == 8 {
+                        let id = f[0].parse::<u32>().ok();
+                        let mut colors = [0u32; 6];
+                        let mut ok = id.is_some();
+                        for (i, slot) in colors.iter_mut().enumerate() {
+                            match parse_hex(f[1 + i]) {
+                                Some(c) => *slot = c,
+                                None => ok = false,
+                            }
+                        }
+                        if let (true, Some(id)) = (ok, id) {
+                            if !themes.iter().any(|t| t.id == id) {
+                                max_item = max_item.max(id);
+                                themes.push(Theme {
+                                    id,
+                                    name: clean_text(&unescape(f[7])),
+                                    colors,
+                                });
+                            }
+                        }
+                    }
+                }
+                "type" => {
+                    let f: Vec<&str> = rest.splitn(5, ' ').collect();
+                    if f.len() == 5 {
+                        if let (Ok(id), Some(color)) = (f[0].parse::<u32>(), parse_hex(f[3])) {
+                            if !types.iter().any(|t| t.id == id) {
+                                max_item = max_item.max(id);
+                                types.push(SpecialType {
+                                    id,
+                                    name: clean_text(&unescape(f[4])),
+                                    color,
+                                    visible: f[2] == "1",
+                                    rule: Rule::parse(f[1]),
+                                });
+                            }
+                        }
+                    }
+                }
+                "habit" => {
+                    let f: Vec<&str> = rest.splitn(4, ' ').collect();
+                    if f.len() == 4 {
+                        if let (Ok(id), Some(color)) = (f[0].parse::<u32>(), parse_hex(f[2])) {
+                            if !habits.iter().any(|h| h.id == id) {
+                                max_item = max_item.max(id);
+                                habits.push(Habit {
+                                    id,
+                                    name: clean_text(&unescape(f[3])),
+                                    color,
+                                    visible: f[1] == "1",
+                                });
+                            }
+                        }
+                    }
+                }
+                "mark" => {
+                    let f: Vec<&str> = rest.split(' ').collect();
+                    if f.len() == 3 {
+                        if let (Ok(h), Some(d), Some(m)) = (
+                            f[0].parse::<u32>(),
+                            Date::parse_iso(f[1]),
+                            Mark::parse(f[2]),
+                        ) {
+                            self.marks.insert((h, d), m);
+                        }
                     }
                 }
                 "event" => {
-                    let mut f = rest.splitn(4, ' ');
-                    let date = f.next().and_then(Date::parse_iso);
-                    let start = f.next().and_then(|v| v.parse::<u16>().ok());
-                    let end = f.next().and_then(|v| v.parse::<u16>().ok());
-                    let title = clean_title(&unescape(f.next().unwrap_or("")));
-                    if let (Some(date), Some(start), Some(end)) = (date, start, end) {
-                        if start < end && end <= DAY_MINUTES {
-                            let id = self.next_id;
-                            self.next_id += 1;
-                            self.events.push(Event {
-                                id,
-                                date,
-                                start,
-                                end,
-                                title,
-                            });
-                        }
+                    if let Some(e) = parse_event(rest) {
+                        pending_events.push(e);
                     }
                 }
                 _ => {}
             }
         }
+
+        // Version 1 files have no lists: keep the defaults.
+        if version >= 2 {
+            self.themes = themes;
+            self.types = types;
+            self.habits = habits;
+        } else {
+            self.themes = default_themes();
+            self.types = default_types();
+            self.habits = default_habits();
+            if let Some(v) = v1_theme {
+                self.settings.theme = match v {
+                    "light" => 2,
+                    "dark" => 3,
+                    _ => 1,
+                };
+            }
+        }
+        if self.themes.is_empty() {
+            self.themes = default_themes();
+        }
+        max_item = max_item
+            .max(self.themes.iter().map(|t| t.id).max().unwrap_or(0))
+            .max(self.types.iter().map(|t| t.id).max().unwrap_or(0))
+            .max(self.habits.iter().map(|h| h.id).max().unwrap_or(0));
+        self.next_item = max_item.max(99) + 1;
+        if !self.themes.iter().any(|t| t.id == self.settings.theme) {
+            self.settings.theme = self.themes[0].id;
+        }
+        if !self.habits.iter().any(|h| h.id == self.settings.habit) {
+            self.settings.habit = self.habits.first().map(|h| h.id).unwrap_or(0);
+        }
+        let habit_ids: Vec<u32> = self.habits.iter().map(|h| h.id).collect();
+        self.marks.retain(|(h, _), _| habit_ids.contains(h));
+
+        for e in &pending_events {
+            max_event = max_event.max(e.id);
+        }
+        self.next_event = max_event + 1;
+        for mut e in pending_events {
+            if e.id == 0 || !event_ids.insert(e.id) {
+                e.id = self.next_event;
+                self.next_event += 1;
+                event_ids.insert(e.id);
+            }
+            if e.kind
+                .is_some_and(|k| !self.types.iter().any(|t| t.id == k))
+            {
+                e.kind = None;
+            }
+            e.normalize();
+            self.events.push(e);
+        }
         self.sort();
     }
 
     pub fn serialize(&self) -> String {
-        let mut o = String::from("yearview 1\n");
+        let mut o = String::from("yearview 2\n");
         let s = &self.settings;
-        let theme = THEMES.get(s.theme).map(|t| t.id).unwrap_or("gray");
-        o.push_str(&format!("set theme {}\n", theme));
-        o.push_str(&format!("set clock24 {}\n", s.clock24 as u8));
-        o.push_str(&format!("set shade_weekends {}\n", s.shade_weekends as u8));
-        o.push_str(&format!("set show_counter {}\n", s.show_counter as u8));
-        for d in &self.stars {
-            o.push_str(&format!("star {}\n", d));
+        let b = |v: bool| v as u8;
+        o.push_str(&format!("set day_counter {}\n", b(s.day_counter)));
+        o.push_str(&format!("set military {}\n", b(s.military)));
+        o.push_str(&format!("set shade_weekends {}\n", b(s.shade_weekends)));
+        o.push_str(&format!("set close_to_tray {}\n", b(s.close_to_tray)));
+        o.push_str(&format!("set no_animations {}\n", b(s.no_animations)));
+        o.push_str(&format!("set notifications {}\n", b(s.notifications)));
+        o.push_str(&format!("set theme {}\n", s.theme));
+        o.push_str(&format!("set habit {}\n", s.habit));
+        for t in &self.themes {
+            let c: Vec<String> = t.colors.iter().map(|&c| hex(c)).collect();
+            o.push_str(&format!(
+                "theme {} {} {}\n",
+                t.id,
+                c.join(" "),
+                escape(&t.name, false)
+            ));
+        }
+        for t in &self.types {
+            o.push_str(&format!(
+                "type {} {} {} {} {}\n",
+                t.id,
+                t.rule.id(),
+                b(t.visible),
+                hex(t.color),
+                escape(&t.name, false)
+            ));
+        }
+        for h in &self.habits {
+            o.push_str(&format!(
+                "habit {} {} {} {}\n",
+                h.id,
+                b(h.visible),
+                hex(h.color),
+                escape(&h.name, false)
+            ));
+        }
+        for ((h, d), m) in &self.marks {
+            o.push_str(&format!("mark {} {} {}\n", h, d, m.code()));
         }
         for e in &self.events {
             o.push_str(&format!(
-                "event {} {} {} {}\n",
-                e.date,
+                "event id={} start={} end={} from={} to={} notify={} at={} color={} kind={} loc={} title={}\n",
+                e.id,
+                e.start_date,
+                e.end_date,
                 e.start,
                 e.end,
-                escape(&e.title)
+                b(e.notify),
+                e.notify_at,
+                e.color.map(hex).unwrap_or_else(|| "-".into()),
+                e.kind.map(|k| k.to_string()).unwrap_or_else(|| "-".into()),
+                escape(&e.location, true),
+                escape(&e.title, true),
             ));
         }
         o
@@ -246,101 +667,294 @@ impl Store {
     }
 
     fn sort(&mut self) {
-        self.events.sort_by_key(|e| (e.date, e.start, e.end, e.id));
+        self.events.sort_by_key(|e| (e.start_date, e.start, e.id));
     }
 
-    fn range_for(&self, date: Date) -> std::ops::Range<usize> {
-        let lo = self.events.partition_point(|e| e.date < date);
-        let hi = self.events.partition_point(|e| e.date <= date);
-        lo..hi
-    }
-
-    /// Events on `date`, sorted by start time.
-    pub fn events_on(&self, date: Date) -> &[Event] {
-        &self.events[self.range_for(date)]
-    }
-
-    pub fn count_on(&self, date: Date) -> usize {
-        self.range_for(date).len()
-    }
+    // ----- events -----
 
     pub fn all_events(&self) -> &[Event] {
         &self.events
     }
 
-    pub fn get(&self, id: u64) -> Option<&Event> {
+    pub fn event(&self, id: u64) -> Option<&Event> {
         self.events.iter().find(|e| e.id == id)
     }
 
-    /// Adds an event and returns its id. Times are clamped to a valid range.
-    pub fn add(&mut self, date: Date, start: u16, end: u16, title: &str) -> u64 {
-        let (start, end) = clamp_range(start, end);
-        let id = self.next_id.max(1);
-        self.next_id = id + 1;
-        self.events.push(Event {
-            id,
-            date,
-            start,
-            end,
-            title: clean_title(title),
-        });
+    /// Events that take any time on `d`, ordered by their start on `d`.
+    pub fn events_on(&self, d: Date) -> Vec<&Event> {
+        let lo_day = d.add_days(-MAX_SPAN_DAYS);
+        let lo = self.events.partition_point(|e| e.start_date < lo_day);
+        let hi = self.events.partition_point(|e| e.start_date <= d);
+        let mut v: Vec<&Event> = self.events[lo..hi]
+            .iter()
+            .filter(|e| e.end_date >= d)
+            .collect();
+        v.sort_by_key(|e| (e.segment_on(d).map(|s| s.0).unwrap_or(0), e.id));
+        v
+    }
+
+    /// Number of events on each day of `year` (index: ordinal - 1).
+    pub fn counts_for_year(&self, year: i32) -> Vec<u16> {
+        let first = Date::new(year, 1, 1).unwrap_or(Date::min());
+        let n = crate::date::days_in_year(year) as i64;
+        let base = first.to_days();
+        let mut v = vec![0u16; n as usize];
+        for e in &self.events {
+            let a = (e.start_date.to_days() - base).max(0);
+            let b = (e.end_date.to_days() - base).min(n - 1);
+            for i in a..=b {
+                if i >= 0 && i < n {
+                    v[i as usize] = v[i as usize].saturating_add(1);
+                }
+            }
+        }
+        v
+    }
+
+    /// Adds an event (fields are normalized) and returns its id.
+    pub fn add_event(&mut self, mut e: Event) -> u64 {
+        e.id = self.next_event;
+        self.next_event += 1;
+        if e.kind.is_some_and(|k| self.type_index(k).is_none()) {
+            e.kind = None;
+        }
+        e.normalize();
+        let id = e.id;
+        self.events.push(e);
         self.sort();
         id
     }
 
-    /// Changes the times of an event. Returns false if the id is unknown.
-    pub fn set_times(&mut self, id: u64, start: u16, end: u16) -> bool {
-        let (start, end) = clamp_range(start, end);
+    /// Changes an event; the result is normalized. False if `id` is unknown.
+    pub fn update_event(&mut self, id: u64, f: impl FnOnce(&mut Event)) -> bool {
         let Some(e) = self.events.iter_mut().find(|e| e.id == id) else {
             return false;
         };
-        e.start = start;
-        e.end = end;
+        f(e);
+        e.id = id;
+        e.normalize();
         self.sort();
         true
     }
 
-    pub fn set_title(&mut self, id: u64, title: &str) -> bool {
-        match self.events.iter_mut().find(|e| e.id == id) {
-            Some(e) => {
-                e.title = clean_title(title);
-                true
-            }
-            None => false,
-        }
-    }
-
-    pub fn remove(&mut self, id: u64) -> Option<Event> {
+    pub fn remove_event(&mut self, id: u64) -> Option<Event> {
         let i = self.events.iter().position(|e| e.id == id)?;
         Some(self.events.remove(i))
     }
 
-    /// Toggles the star on `date`. Returns the new state.
-    pub fn toggle_star(&mut self, date: Date) -> bool {
-        if self.stars.remove(&date) {
-            false
-        } else {
-            self.stars.insert(date);
-            true
+    /// Display color of an event.
+    pub fn event_color(&self, e: &Event) -> Rgb {
+        if let Some(c) = e.color {
+            return c;
+        }
+        e.kind
+            .and_then(|k| self.type_index(k))
+            .map(|i| self.types[i].color)
+            .unwrap_or(DEFAULT_EVENT_COLOR)
+    }
+
+    /// Events not yet ended at (`date`, `minute`), soonest first.
+    pub fn upcoming(&self, date: Date, minute: u16, limit: usize) -> Vec<&Event> {
+        let lo = self
+            .events
+            .partition_point(|e| e.start_date < date.add_days(-MAX_SPAN_DAYS));
+        let mut v: Vec<&Event> = self.events[lo..]
+            .iter()
+            .filter(|e| e.end_date > date || (e.end_date == date && e.end > minute))
+            .collect();
+        v.sort_by_key(|e| (e.start_date, e.start, e.id));
+        v.truncate(limit);
+        v
+    }
+
+    /// Events whose notification is due at (`date`, `minute`).
+    pub fn due_notifications(&self, date: Date, minute: u16) -> Vec<&Event> {
+        let lo = self.events.partition_point(|e| e.start_date < date);
+        let hi = self.events.partition_point(|e| e.start_date <= date);
+        self.events[lo..hi]
+            .iter()
+            .filter(|e| e.notify && e.notify_at == minute)
+            .collect()
+    }
+
+    // ----- special types -----
+
+    pub fn type_index(&self, id: u32) -> Option<usize> {
+        self.types.iter().position(|t| t.id == id)
+    }
+
+    pub fn add_type(&mut self, name: &str) -> u32 {
+        let id = self.take_item_id();
+        let palette = [0x6FA66A, 0xE0A458, 0x3F8F6B, 0xA66565, 0x6590A6, 0x9C65A6];
+        let color = palette[self.types.len() % palette.len()];
+        self.types.push(SpecialType {
+            id,
+            name: clean_text(name),
+            color,
+            visible: true,
+            rule: Rule::User,
+        });
+        id
+    }
+
+    /// Removes a type; its events keep their own color but lose the type.
+    pub fn remove_type(&mut self, id: u32) {
+        let Some(i) = self.type_index(id) else {
+            return;
+        };
+        let color = self.types[i].color;
+        self.types.remove(i);
+        for e in self.events.iter_mut().filter(|e| e.kind == Some(id)) {
+            e.kind = None;
+            e.color.get_or_insert(color);
         }
     }
 
-    /// Events that have not ended at (`date`, `minute`), soonest first.
-    pub fn upcoming(&self, date: Date, minute: u16, limit: usize) -> Vec<&Event> {
-        let lo = self.events.partition_point(|e| e.date < date);
-        self.events[lo..]
-            .iter()
-            .filter(|e| e.date > date || e.end > minute)
-            .take(limit)
-            .collect()
+    /// The first visible type that applies to `d` (list order is priority).
+    pub fn special_color(&self, d: Date, day_events: &[&Event]) -> Option<Rgb> {
+        for t in self.types.iter().filter(|t| t.visible) {
+            let hit = match t.rule {
+                Rule::Weekends => d.is_weekend(),
+                Rule::FederalHolidays => {
+                    federal_holiday(d).is_some() || day_events.iter().any(|e| e.kind == Some(t.id))
+                }
+                Rule::User => day_events.iter().any(|e| e.kind == Some(t.id)),
+            };
+            if hit {
+                return Some(t.color);
+            }
+        }
+        None
+    }
+
+    // ----- habits -----
+
+    pub fn habit_index(&self, id: u32) -> Option<usize> {
+        self.habits.iter().position(|h| h.id == id)
+    }
+
+    pub fn add_habit(&mut self, name: &str) -> u32 {
+        let id = self.take_item_id();
+        let palette = [0xB88C8C, 0x6590A6, 0x6FA66A, 0xCED164, 0x9C65A6, 0xE0A458];
+        let color = palette[self.habits.len() % palette.len()];
+        self.habits.push(Habit {
+            id,
+            name: clean_text(name),
+            color,
+            visible: true,
+        });
+        if self.habit_index(self.settings.habit).is_none() {
+            self.settings.habit = id;
+        }
+        id
+    }
+
+    pub fn remove_habit(&mut self, id: u32) {
+        if let Some(i) = self.habit_index(id) {
+            self.habits.remove(i);
+            self.marks.retain(|(h, _), _| *h != id);
+            if self.settings.habit == id {
+                self.settings.habit = self.habits.first().map(|h| h.id).unwrap_or(0);
+            }
+        }
+    }
+
+    pub fn mark(&self, habit: u32, d: Date) -> Option<Mark> {
+        self.marks.get(&(habit, d)).copied()
+    }
+
+    pub fn set_mark(&mut self, habit: u32, d: Date, m: Option<Mark>) {
+        match m {
+            Some(m) => {
+                self.marks.insert((habit, d), m);
+            }
+            None => {
+                self.marks.remove(&(habit, d));
+            }
+        }
+    }
+
+    // ----- themes -----
+
+    pub fn theme_index(&self, id: u32) -> Option<usize> {
+        self.themes.iter().position(|t| t.id == id)
+    }
+
+    pub fn active_theme(&self) -> &Theme {
+        let i = self.theme_index(self.settings.theme).unwrap_or(0);
+        &self.themes[i.min(self.themes.len() - 1)]
+    }
+
+    /// Copies the active theme as a new theme and returns its id.
+    pub fn add_theme(&mut self, name: &str) -> u32 {
+        let id = self.take_item_id();
+        let colors = self.active_theme().colors;
+        self.themes.push(Theme {
+            id,
+            name: clean_text(name),
+            colors,
+        });
+        id
+    }
+
+    /// Removes a theme. The last theme cannot be removed.
+    pub fn remove_theme(&mut self, id: u32) -> bool {
+        if self.themes.len() <= 1 {
+            return false;
+        }
+        let Some(i) = self.theme_index(id) else {
+            return false;
+        };
+        self.themes.remove(i);
+        if self.settings.theme == id {
+            self.settings.theme = self.themes[0].id;
+        }
+        true
     }
 }
 
-/// Makes `start < end <= 1440` with at least `MIN_DURATION` minutes.
-pub fn clamp_range(start: u16, end: u16) -> (u16, u16) {
-    let start = start.min(DAY_MINUTES - MIN_DURATION);
-    let end = end.clamp(start + MIN_DURATION, DAY_MINUTES);
-    (start, end)
+/// Parses an event line: `key=value` tokens (version 2) or the version 1
+/// form `DATE START END TITLE`.
+fn parse_event(rest: &str) -> Option<Event> {
+    let first = rest.split(' ').next().unwrap_or("");
+    if !first.contains('=') {
+        let mut f = rest.splitn(4, ' ');
+        let date = Date::parse_iso(f.next()?)?;
+        let start = f.next()?.parse::<u16>().ok()?;
+        let end = f.next()?.parse::<u16>().ok()?;
+        if start >= end || end > DAY_MINUTES {
+            return None;
+        }
+        let mut e = Event::new(date, start, end);
+        e.title = unescape(f.next().unwrap_or(""));
+        return Some(e);
+    }
+    let mut kv: HashMap<&str, String> = HashMap::new();
+    for tok in rest.split(' ') {
+        if let Some((k, v)) = tok.split_once('=') {
+            kv.insert(k, unescape(v));
+        }
+    }
+    let start_date = Date::parse_iso(kv.get("start")?)?;
+    let end_date = kv
+        .get("end")
+        .and_then(|v| Date::parse_iso(v))
+        .unwrap_or(start_date);
+    let start = kv.get("from")?.parse::<u16>().ok()?;
+    let end = kv.get("to")?.parse::<u16>().ok()?;
+    if start > DAY_MINUTES || end > DAY_MINUTES || (start_date == end_date && start >= end) {
+        return None;
+    }
+    let mut e = Event::new(start_date, start, end);
+    e.end_date = end_date;
+    e.id = kv.get("id").and_then(|v| v.parse().ok()).unwrap_or(0);
+    e.notify = kv.get("notify").is_some_and(|v| v == "1");
+    e.notify_at = kv.get("at").and_then(|v| v.parse().ok()).unwrap_or(start);
+    e.color = kv.get("color").and_then(|v| parse_hex(v));
+    e.kind = kv.get("kind").and_then(|v| v.parse().ok());
+    e.location = kv.get("loc").cloned().unwrap_or_default();
+    e.title = kv.get("title").cloned().unwrap_or_default();
+    Some(e)
 }
 
 #[cfg(test)]
@@ -351,71 +965,178 @@ mod tests {
         Date::new(y, m, day).unwrap()
     }
 
-    #[test]
-    fn round_trip() {
+    fn sample() -> Store {
         let mut s = Store::in_memory();
-        s.settings.theme = 2;
-        s.settings.clock24 = false;
-        s.add(d(2027, 1, 5), 540, 630, "Dentist\tvisit \\ ok");
-        s.add(d(2027, 1, 5), 480, 500, "Early");
-        s.add(d(2026, 12, 31), 0, 1440, "All day");
-        s.toggle_star(d(2027, 3, 1));
+        s.settings.military = true;
+        s.settings.theme = 3;
+        let mut e = Event::new(d(2027, 6, 16), 0, 1440);
+        e.title = "All day event".into();
+        e.location = "10005 Wall Street\nNew York, NY".into();
+        e.notify = true;
+        e.notify_at = 720;
+        e.kind = Some(2);
+        s.add_event(e);
+        let mut m = Event::new(d(2027, 6, 30), 1320, 120);
+        m.end_date = d(2027, 7, 2);
+        m.title = "Trip = fun \\ yes".into();
+        m.color = Some(0x123456);
+        s.add_event(m);
+        s.add_event(Event::new(d(2027, 6, 16), 60, 90));
+        let h = s.add_habit("Run");
+        s.set_mark(1, d(2027, 6, 1), Some(Mark::Yes));
+        s.set_mark(h, d(2027, 6, 2), Some(Mark::Sorta));
+        s.add_type("Gym");
+        s.add_theme("Mine");
+        s
+    }
+
+    #[test]
+    fn round_trip_v2() {
+        let s = sample();
         let text = s.serialize();
         let mut t = Store::in_memory();
         t.parse(&text);
         assert_eq!(t.settings, s.settings);
-        assert_eq!(t.stars, s.stars);
-        let titles: Vec<_> = t.all_events().iter().map(|e| e.title.as_str()).collect();
-        assert_eq!(titles, ["All day", "Early", "Dentist visit \\ ok"]);
+        assert_eq!(t.types, s.types);
+        assert_eq!(t.habits, s.habits);
+        assert_eq!(t.themes, s.themes);
+        assert_eq!(t.marks, s.marks);
+        assert_eq!(t.all_events(), s.all_events());
         assert_eq!(t.serialize(), text);
+        // New ids continue after the loaded ones.
+        let id = t.add_type("x");
+        assert!(id > s.types.iter().map(|t| t.id).max().unwrap());
     }
 
     #[test]
-    fn rejects_bad_lines() {
+    fn reads_version_1_files() {
         let mut s = Store::in_memory();
         s.parse(
-            "yearview 1\nevent 2027-02-30 1 2 x\nevent 2027-01-01 600 500 x\nevent 2027-01-01 0 1441 x\n\
-             event 2027-01-01 a b c\nevent\nstar nope\nset theme neon\nset\ngarbage line\n\
-             event 2027-01-01 60 120\nevent 2027-01-01 60 120 ok title\r\n",
+            "yearview 1\nset theme dark\nset clock24 1\nstar 2027-01-01\n\
+             event 2027-01-05 540 630 Dentist\\tvisit\nevent 2027-02-30 1 2 bad\n",
         );
-        assert_eq!(s.all_events().len(), 2);
-        assert_eq!(s.settings.theme, 0);
-        assert!(s.stars.is_empty());
+        assert_eq!(s.settings.theme, 3);
+        assert!(s.settings.military);
+        assert_eq!(s.themes.len(), 9);
+        assert_eq!(s.types.len(), 8);
+        assert_eq!(s.habits.len(), 1);
+        let ev = s.all_events();
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].title, "Dentist visit");
+        assert_eq!((ev[0].start, ev[0].end), (540, 630));
     }
 
     #[test]
-    fn queries_and_edits() {
+    fn version_2_keeps_empty_lists_and_repairs_bad_ids() {
         let mut s = Store::in_memory();
-        let a = s.add(d(2027, 1, 5), 600, 660, "A");
-        let b = s.add(d(2027, 1, 5), 540, 560, "B");
-        let c = s.add(d(2027, 1, 6), 60, 120, "C");
-        assert_eq!(s.count_on(d(2027, 1, 5)), 2);
-        assert_eq!(s.events_on(d(2027, 1, 5))[0].id, b);
-        assert_eq!(s.count_on(d(2027, 1, 7)), 0);
-        assert!(s.set_times(b, 700, 720));
-        assert_eq!(s.events_on(d(2027, 1, 5))[0].id, a);
-        assert!(s.set_title(a, "  new\ntitle  "));
-        assert_eq!(s.get(a).unwrap().title, "new title");
-        let up: Vec<u64> = s
-            .upcoming(d(2027, 1, 5), 690, 10)
-            .iter()
-            .map(|e| e.id)
-            .collect();
-        assert_eq!(up, [b, c]);
-        assert!(s.remove(c).is_some());
-        assert!(s.remove(c).is_none());
-        assert!(!s.set_times(c, 0, 10));
-        assert!(s.toggle_star(d(2027, 1, 1)));
-        assert!(!s.toggle_star(d(2027, 1, 1)));
+        s.parse(
+            "yearview 2\nset theme 77\nset habit 5\nevent id=4 start=2027-01-01 from=0 to=60 kind=9 title=a\n\
+             event id=4 start=2027-01-02 from=0 to=60 title=b\nevent start=2027-01-03 from=60 to=0 title=bad\n\
+             mark 3 2027-01-01 y\ntheme x 000000 000000 000000 000000 000000 000000 Broken\n",
+        );
+        assert!(s.types.is_empty());
+        assert!(s.habits.is_empty());
+        assert_eq!(s.themes.len(), 9, "no themes: defaults come back");
+        assert_eq!(s.settings.theme, 1);
+        assert_eq!(s.settings.habit, 0);
+        assert!(s.marks.is_empty());
+        let ev = s.all_events();
+        assert_eq!(ev.len(), 2);
+        assert_ne!(ev[0].id, ev[1].id);
+        assert_eq!(ev[0].kind, None, "unknown type removed");
     }
 
     #[test]
-    fn range_clamping() {
-        assert_eq!(clamp_range(0, 0), (0, 15));
-        assert_eq!(clamp_range(1439, 1440), (1425, 1440));
-        assert_eq!(clamp_range(500, 2000), (500, 1440));
-        let long: String = "x".repeat(500);
-        assert_eq!(clean_title(&long).chars().count(), MAX_TITLE_CHARS);
+    fn multiday_segments_and_queries() {
+        let s = sample();
+        let on = |m, day| {
+            s.events_on(d(2027, m, day))
+                .iter()
+                .map(|e| e.title.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(on(6, 16), ["All day event", ""]);
+        assert_eq!(on(7, 1), ["Trip = fun \\ yes"]);
+        assert!(on(7, 3).is_empty());
+        let trip = s.all_events().iter().find(|e| e.is_multiday()).unwrap();
+        assert_eq!(trip.segment_on(d(2027, 6, 30)), Some((1320, 1440)));
+        assert_eq!(trip.segment_on(d(2027, 7, 1)), Some((0, 1440)));
+        assert_eq!(trip.segment_on(d(2027, 7, 2)), Some((0, 120)));
+        let counts = s.counts_for_year(2027);
+        assert_eq!(counts[d(2027, 6, 16).ordinal() as usize - 1], 2);
+        assert_eq!(counts[d(2027, 7, 2).ordinal() as usize - 1], 1);
+        assert_eq!(counts.len(), 365);
+        let up = s.upcoming(d(2027, 6, 16), 100, 10);
+        assert_eq!(up.len(), 2);
+        let due = s.due_notifications(d(2027, 6, 16), 720);
+        assert_eq!(due.len(), 1);
+        assert!(s.due_notifications(d(2027, 6, 16), 721).is_empty());
+    }
+
+    #[test]
+    fn normalize_fixes_everything() {
+        let mut e = Event::new(d(2027, 1, 5), 2000, 0);
+        e.end_date = d(2026, 1, 1);
+        e.title = "a\nb".into();
+        e.notify_at = 5000;
+        e.color = Some(0xFF00_0000 | 0x112233);
+        e.normalize();
+        assert!(e.start_date <= e.end_date);
+        assert!(e.end_date.to_days() - e.start_date.to_days() <= MAX_SPAN_DAYS);
+        assert_eq!(e.title, "a b");
+        assert_eq!(e.notify_at, 1439);
+        assert_eq!(e.color, Some(0x112233));
+        let mut one = Event::new(d(2027, 1, 5), 1439, 10);
+        one.normalize();
+        assert_eq!((one.start, one.end), (1425, 1440));
+    }
+
+    #[test]
+    fn types_habits_themes() {
+        let mut s = sample();
+        let gym = s.types.iter().find(|t| t.name == "Gym").unwrap().id;
+        let mut e = Event::new(d(2027, 3, 3), 60, 120);
+        e.kind = Some(gym);
+        let id = s.add_event(e);
+        let day = d(2027, 3, 3);
+        let evs = s.events_on(day);
+        assert_eq!(
+            s.special_color(day, &evs),
+            Some(s.types.last().unwrap().color)
+        );
+        // Federal holiday wins by list order; weekends apply on Saturday.
+        let jul4 = d(2027, 7, 4);
+        assert_eq!(s.special_color(jul4, &[]), Some(0xB88C8C));
+        s.types[0].visible = false;
+        assert_eq!(
+            s.special_color(jul4, &[]),
+            Some(0x989898),
+            "Sunday -> weekends"
+        );
+        let color = s.types.last().unwrap().color;
+        s.remove_type(gym);
+        assert_eq!(s.event(id).unwrap().kind, None);
+        assert_eq!(s.event(id).unwrap().color, Some(color));
+        move_item(&mut s.types, 0, 99);
+        assert_eq!(s.types.last().unwrap().id, 1);
+        // Habits.
+        let run = s.habits[1].id;
+        s.settings.habit = run;
+        s.remove_habit(run);
+        assert_eq!(s.settings.habit, 1);
+        assert!(s.marks.keys().all(|(h, _)| *h != run));
+        // Themes: copy active, cannot delete the last.
+        s.settings.theme = 5;
+        let mine = s.add_theme("Copy");
+        assert_eq!(s.themes.last().unwrap().colors, s.themes[4].colors);
+        assert!(s.remove_theme(5));
+        assert_eq!(s.settings.theme, s.themes[0].id);
+        let ids: Vec<u32> = s.themes.iter().map(|t| t.id).collect();
+        for t in ids {
+            s.remove_theme(t);
+        }
+        assert_eq!(s.themes.len(), 1);
+        let _ = mine;
     }
 
     #[test]
@@ -425,13 +1146,46 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let mut s = Store::open(path.clone()).unwrap();
         assert!(s.all_events().is_empty());
-        s.add(d(2027, 4, 1), 60, 90, "Saved");
+        s.add_event(Event::new(d(2027, 4, 1), 60, 90));
         s.save().unwrap();
         let t = Store::open(path.clone()).unwrap();
-        assert_eq!(t.all_events()[0].title, "Saved");
-        s.add(d(2027, 4, 2), 60, 90, "Unsaved");
+        assert_eq!(t.all_events().len(), 1);
+        s.add_event(Event::new(d(2027, 4, 2), 60, 90));
         s.reload().unwrap();
         assert_eq!(s.all_events().len(), 1);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_flags() {
+        let mut s = Settings::default();
+        for i in 0..6 {
+            let before = s.flag(i);
+            s.toggle(i);
+            assert_ne!(before, s.flag(i));
+        }
+        assert_eq!(clamp_range(0, 0), (0, 15));
+        assert_eq!(clean_text(&"x".repeat(500)).chars().count(), MAX_TEXT_CHARS);
+    }
+
+    #[test]
+    fn readme_sample_parses() {
+        let readme = include_str!("../README.md");
+        let start = readme
+            .find("yearview 2\nset day_counter")
+            .expect("sample in README");
+        let end = start + readme[start..].find("```").unwrap();
+        let mut s = Store::in_memory();
+        s.parse(&readme[start..end]);
+        assert_eq!(s.themes.len(), 1);
+        assert_eq!(s.types.len(), 3);
+        assert_eq!(s.types[2].rule, Rule::Weekends);
+        assert_eq!(s.marks.len(), 1);
+        let e = s.event(1).expect("event");
+        assert_eq!(
+            (e.title.as_str(), e.location.as_str(), e.kind, e.notify_at),
+            ("Team planning", "Room 4", Some(2), 530)
+        );
+        assert_eq!(s.serialize(), readme[start..end]);
     }
 }

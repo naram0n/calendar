@@ -223,8 +223,87 @@ pub fn format_time(minutes: u16, clock24: bool) -> String {
             12 => (12, "PM"),
             _ => (h - 12, "PM"),
         };
-        format!("{}:{:02} {}", h12, m, suffix)
+        format!("{}:{:02}{}", h12, m, suffix)
     }
+}
+
+/// "6/16/27"
+pub fn format_mdy_short(d: Date) -> String {
+    format!("{}/{}/{:02}", d.month, d.day, d.year.rem_euclid(100))
+}
+
+/// "6/16/2027"
+pub fn format_mdy_long(d: Date) -> String {
+    format!("{}/{}/{}", d.month, d.day, d.year)
+}
+
+/// Parses a clock time: "9", "930", "9:30", "09:30", "21:15", "9pm",
+/// "9:30 AM", "12am". Returns minutes after midnight (0..=1439).
+pub fn parse_time(s: &str) -> Option<u16> {
+    let t = s.trim().to_ascii_lowercase().replace(' ', "");
+    let (body, ampm) = if let Some(b) = t.strip_suffix("am") {
+        (b.to_string(), Some(false))
+    } else if let Some(b) = t.strip_suffix("pm") {
+        (b.to_string(), Some(true))
+    } else {
+        (t.clone(), None)
+    };
+    if body.is_empty() || body.len() > 5 {
+        return None;
+    }
+    let (h, m): (u16, u16) = if let Some((a, b)) = body.split_once(':') {
+        if b.len() != 2 || a.is_empty() || a.len() > 2 {
+            return None;
+        }
+        (a.parse().ok()?, b.parse().ok()?)
+    } else {
+        if !body.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        match body.len() {
+            1 | 2 => (body.parse().ok()?, 0),
+            3 | 4 => {
+                let v: u16 = body.parse().ok()?;
+                (v / 100, v % 100)
+            }
+            _ => return None,
+        }
+    };
+    if m > 59 {
+        return None;
+    }
+    let h = match ampm {
+        Some(pm) => {
+            if h == 0 || h > 12 {
+                return None;
+            }
+            (h % 12) + if pm { 12 } else { 0 }
+        }
+        None => h,
+    };
+    if h > 23 {
+        return None;
+    }
+    Some(h * 60 + m)
+}
+
+/// Parses "6/16/27", "6/16/2027" or "2027-06-16". Two-digit years are
+/// 2000-2099.
+pub fn parse_date(s: &str) -> Option<Date> {
+    let t = s.trim();
+    if t.contains('-') {
+        return Date::parse_iso(t);
+    }
+    let mut p = t.split('/');
+    let m = p.next()?.trim().parse::<u8>().ok()?;
+    let d = p.next()?.trim().parse::<u8>().ok()?;
+    let ys = p.next()?.trim();
+    if p.next().is_some() {
+        return None;
+    }
+    let y = ys.parse::<i32>().ok()?;
+    let y = if ys.len() <= 2 { 2000 + y } else { y };
+    Date::new(y, m, d)
 }
 
 /// Short hour label for the timeline gutter.
@@ -328,12 +407,45 @@ mod tests {
     }
 
     #[test]
+    fn parse_times_and_dates() {
+        for (s, v) in [
+            ("9", 540),
+            ("09:30", 570),
+            ("930", 570),
+            ("21:15", 1275),
+            ("9pm", 1260),
+            ("9:30 AM", 570),
+            ("12am", 0),
+            ("12:00PM", 720),
+            ("0", 0),
+            ("23:59", 1439),
+        ] {
+            assert_eq!(parse_time(s), Some(v), "{s}");
+        }
+        for s in [
+            "", "24:00", "13pm", "0am", "9:5", "abc", "12:60", "123456", ":30", "9:300",
+        ] {
+            assert_eq!(parse_time(s), None, "{s}");
+        }
+        assert_eq!(parse_date("6/16/27"), Date::new(2027, 6, 16));
+        assert_eq!(parse_date(" 6/16/2027 "), Date::new(2027, 6, 16));
+        assert_eq!(parse_date("2027-06-16"), Date::new(2027, 6, 16));
+        assert_eq!(parse_date("2/30/27"), None);
+        assert_eq!(parse_date("6/16"), None);
+        assert_eq!(parse_date("6/16/27/1"), None);
+    }
+
+    #[test]
     fn time_labels() {
         assert_eq!(format_time(0, true), "00:00");
         assert_eq!(format_time(1440, true), "24:00");
-        assert_eq!(format_time(0, false), "12:00 AM");
-        assert_eq!(format_time(12 * 60 + 5, false), "12:05 PM");
-        assert_eq!(format_time(13 * 60, false), "1:00 PM");
+        assert_eq!(format_time(0, false), "12:00AM");
+        assert_eq!(format_time(12 * 60 + 5, false), "12:05PM");
+        assert_eq!(format_time(13 * 60, false), "1:00PM");
+        let d = Date::new(2027, 6, 16).unwrap();
+        assert_eq!(format_mdy_short(d), "6/16/27");
+        assert_eq!(format_mdy_long(d), "6/16/2027");
+        assert_eq!(format_mdy_short(Date::new(2005, 1, 2).unwrap()), "1/2/05");
         assert_eq!(format_hour(0, false), "12 AM");
         assert_eq!(format_hour(15, false), "3 PM");
         assert_eq!(format_hour(9, true), "09:00");

@@ -1,106 +1,225 @@
-//! Color themes. "Gray" matches the mockup.
+//! Themes. A theme has six colors (the theme editor slots); every other
+//! color in the UI is derived from them in [`Palette`].
 
 use crate::canvas::{rgb, with_alpha, Color};
 
-#[derive(Clone, Copy, Debug)]
-pub struct Theme {
-    pub id: &'static str,
-    pub name: &'static str,
-    /// Top band behind the header.
-    pub backdrop: Color,
-    /// Toolbar strip behind the icons and buttons.
-    pub toolbar: Color,
-    /// Main surface (year grid, day view).
-    pub surface: Color,
-    /// Weekend cells.
-    pub weekend: Color,
-    /// Text, icons and outlines.
-    pub ink: Color,
-    /// Day counter next to the year (mockup color in "Gray").
-    pub muted: Color,
-    /// Secondary text with good contrast (times, hour labels, hints).
-    pub ink2: Color,
-    /// Grid lines.
-    pub line: Color,
-    /// Light lines (half hours).
-    pub faint: Color,
-    pub hover: Color,
-    pub selected: Color,
-    /// Badge behind today's number.
-    pub today_bg: Color,
-    pub today_fg: Color,
-    pub event_bg: Color,
-    pub event_fg: Color,
-    pub panel: Color,
-    pub accent: Color,
-}
+/// 0xRRGGBB
+pub type Rgb = u32;
 
-pub const THEMES: [Theme; 3] = [
-    Theme {
-        id: "gray",
-        name: "Gray",
-        backdrop: rgb(0x5B5B5B),
-        toolbar: rgb(0x949494),
-        surface: rgb(0xB3B3B3),
-        weekend: rgb(0x989898),
-        ink: rgb(0x000000),
-        muted: rgb(0x989898),
-        ink2: rgb(0x3F3F3F),
-        line: rgb(0x000000),
-        faint: rgb(0x9E9E9E),
-        hover: with_alpha(0xFFFFFF, 0x3C),
-        selected: rgb(0xE2E2E2),
-        today_bg: rgb(0x000000),
-        today_fg: rgb(0xFFFFFF),
-        event_bg: rgb(0xD6D6D6),
-        event_fg: rgb(0x000000),
-        panel: rgb(0xC4C4C4),
-        accent: rgb(0x000000),
-    },
-    Theme {
-        id: "light",
-        name: "Light",
-        backdrop: rgb(0xCDD2DA),
-        toolbar: rgb(0xE3E6EB),
-        surface: rgb(0xF7F8FA),
-        weekend: rgb(0xE6E9EE),
-        ink: rgb(0x1B1E23),
-        muted: rgb(0x8E96A1),
-        ink2: rgb(0x58606C),
-        line: rgb(0x9AA3AF),
-        faint: rgb(0xDDE1E7),
-        hover: with_alpha(0x2F6FDE, 0x1C),
-        selected: rgb(0xCFDFFB),
-        today_bg: rgb(0x2F6FDE),
-        today_fg: rgb(0xFFFFFF),
-        event_bg: rgb(0xDCE7FC),
-        event_fg: rgb(0x1B1E23),
-        panel: rgb(0xFFFFFF),
-        accent: rgb(0x2F6FDE),
-    },
-    Theme {
-        id: "dark",
-        name: "Dark",
-        backdrop: rgb(0x0E0F11),
-        toolbar: rgb(0x2A2C31),
-        surface: rgb(0x1B1C20),
-        weekend: rgb(0x24262B),
-        ink: rgb(0xE4E5E7),
-        muted: rgb(0x737880),
-        ink2: rgb(0xA4A8AF),
-        line: rgb(0x43464D),
-        faint: rgb(0x2B2D32),
-        hover: with_alpha(0xFFFFFF, 0x14),
-        selected: rgb(0x33415A),
-        today_bg: rgb(0xE4E5E7),
-        today_fg: rgb(0x1B1C20),
-        event_bg: rgb(0x2C3A52),
-        event_fg: rgb(0xE4E5E7),
-        panel: rgb(0x26282D),
-        accent: rgb(0x8AB4F8),
-    },
+pub const SLOT_MONTH: usize = 0;
+pub const SLOT_TEXT: usize = 1;
+pub const SLOT_GRID: usize = 2;
+pub const SLOT_FRONT: usize = 3;
+pub const SLOT_MIDDLE: usize = 4;
+pub const SLOT_BACK: usize = 5;
+
+pub const SLOT_NAMES: [&str; 6] = [
+    "Month label",
+    "Text and icons",
+    "Grid color",
+    "Front BG",
+    "Middle BG",
+    "Back BG",
 ];
 
-pub fn theme_index(id: &str) -> usize {
-    THEMES.iter().position(|t| t.id == id).unwrap_or(0)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Theme {
+    pub id: u32,
+    pub name: String,
+    /// Month label, text and icons, grid, front BG, middle BG, back BG.
+    pub colors: [Rgb; 6],
+}
+
+/// The built-in themes, in list order. "Development Gray" is the mockup.
+pub fn default_themes() -> Vec<Theme> {
+    let t = |id: u32, name: &str, colors: [Rgb; 6]| Theme {
+        id,
+        name: name.to_string(),
+        colors,
+    };
+    vec![
+        t(
+            1,
+            "Development Gray",
+            [0x000000, 0x000000, 0x000000, 0xB3B3B3, 0x949494, 0x5B5B5B],
+        ),
+        t(
+            2,
+            "Light Mode V1",
+            [0x1B1E23, 0x1B1E23, 0x9AA3AF, 0xF7F8FA, 0xE3E6EB, 0xCDD2DA],
+        ),
+        t(
+            3,
+            "Dark Mode V1",
+            [0xE4E5E7, 0xE4E5E7, 0x4A4D55, 0x1B1C20, 0x2A2C31, 0x0E0F11],
+        ),
+        t(
+            4,
+            "Vampire",
+            [0xE0313F, 0xF0E2E2, 0x6B1D24, 0x1C0A0C, 0x3A1015, 0x0C0405],
+        ),
+        t(
+            5,
+            "Razer Green",
+            [0x44D62C, 0x44D62C, 0x1F5F16, 0x111111, 0x1D1D1D, 0x000000],
+        ),
+        t(
+            6,
+            "Purple Rain",
+            [0xD9B8FF, 0xEFE4FF, 0x6B4A99, 0x2A1842, 0x3D2560, 0x150B22],
+        ),
+        t(
+            7,
+            "AMOLED Black",
+            [0xFFFFFF, 0xE6E6E6, 0x3A3A3A, 0x000000, 0x121212, 0x000000],
+        ),
+        t(
+            8,
+            "Discord-y",
+            [0xFFFFFF, 0xDBDEE1, 0x4E5058, 0x313338, 0x2B2D31, 0x1E1F22],
+        ),
+        t(
+            9,
+            "Gameboy Color",
+            [0x0F380F, 0x0F380F, 0x306230, 0x9BBC0F, 0x8BAC0F, 0x306230],
+        ),
+    ]
+}
+
+/// Mixes `a` toward `b` by `t` (0..=1).
+pub fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    let t = t.clamp(0.0, 1.0);
+    let ch = |shift: u32| {
+        let x = ((a >> shift) & 0xFF) as f32;
+        let y = ((b >> shift) & 0xFF) as f32;
+        ((x + (y - x) * t).round() as u32).min(255) << shift
+    };
+    ch(16) | ch(8) | ch(0)
+}
+
+/// Relative luminance (0..=1), sRGB approximation.
+pub fn luminance(c: Rgb) -> f32 {
+    let r = ((c >> 16) & 0xFF) as f32 / 255.0;
+    let g = ((c >> 8) & 0xFF) as f32 / 255.0;
+    let b = (c & 0xFF) as f32 / 255.0;
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+/// Parses "#RRGGBB", "RRGGBB" or "#RGB".
+pub fn parse_hex(s: &str) -> Option<Rgb> {
+    let h = s.trim().trim_start_matches('#');
+    let valid = h.chars().all(|c| c.is_ascii_hexdigit());
+    match (h.len(), valid) {
+        (6, true) => u32::from_str_radix(h, 16).ok(),
+        (3, true) => {
+            let v = u32::from_str_radix(h, 16).ok()?;
+            let (r, g, b) = ((v >> 8) & 0xF, (v >> 4) & 0xF, v & 0xF);
+            Some((r * 17) << 16 | (g * 17) << 8 | (b * 17))
+        }
+        _ => None,
+    }
+}
+
+pub fn hex(c: Rgb) -> String {
+    format!("#{:06X}", c & 0xFF_FFFF)
+}
+
+/// Every color the UI draws with.
+#[derive(Clone, Copy, Debug)]
+pub struct Palette {
+    pub month: Color,
+    pub text: Color,
+    pub grid: Color,
+    pub front: Color,
+    pub middle: Color,
+    pub back: Color,
+    /// Weekend cells, alternate timeline rows.
+    pub weekend: Color,
+    /// Clock, placeholders, "add new" buttons.
+    pub muted: Color,
+    pub hover: Color,
+    /// Shade over days before today.
+    pub past: Color,
+    pub shadow: Color,
+    /// Color of an event with no type and no own color.
+    pub event: Color,
+    /// Fill of the "delete" crosses.
+    pub delete: Color,
+    /// Check marks drawn on filled check boxes.
+    pub on_text: Color,
+}
+
+pub const DEFAULT_EVENT_COLOR: Rgb = 0xB88C8C;
+
+impl Palette {
+    pub fn new(t: &Theme) -> Palette {
+        let c = t.colors;
+        let front = c[SLOT_FRONT];
+        let text = c[SLOT_TEXT];
+        Palette {
+            month: rgb(c[SLOT_MONTH]),
+            text: rgb(text),
+            grid: rgb(c[SLOT_GRID]),
+            front: rgb(front),
+            middle: rgb(c[SLOT_MIDDLE]),
+            back: rgb(c[SLOT_BACK]),
+            weekend: rgb(mix(front, text, 0.15)),
+            muted: rgb(mix(front, text, 0.15)),
+            hover: with_alpha(text, 0x1C),
+            past: with_alpha(c[SLOT_BACK], 0x4D),
+            shadow: with_alpha(0x000000, 0x94),
+            event: rgb(DEFAULT_EVENT_COLOR),
+            delete: rgb(0xA66565),
+            on_text: rgb(front),
+        }
+    }
+
+    /// Text color that reads well on `bg`.
+    pub fn text_on(&self, bg: Rgb) -> Color {
+        if luminance(bg) > 0.45 {
+            rgb(0x000000)
+        } else {
+            rgb(0xFFFFFF)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mockup_colors_come_out_of_development_gray() {
+        let p = Palette::new(&default_themes()[0]);
+        assert_eq!(p.weekend & 0xFF_FFFF, 0x989898);
+        assert_eq!(p.muted & 0xFF_FFFF, 0x989898);
+        assert_eq!(p.front & 0xFF_FFFF, 0xB3B3B3);
+        assert_eq!(p.past >> 24, 0x4D);
+    }
+
+    #[test]
+    fn nine_unique_themes() {
+        let t = default_themes();
+        assert_eq!(t.len(), 9);
+        let mut ids: Vec<u32> = t.iter().map(|t| t.id).collect();
+        ids.dedup();
+        assert_eq!(ids.len(), 9);
+        // Text must contrast with the front background in every theme.
+        for th in &t {
+            let d = (luminance(th.colors[SLOT_TEXT]) - luminance(th.colors[SLOT_FRONT])).abs();
+            assert!(d > 0.35, "{} contrast {d}", th.name);
+        }
+    }
+
+    #[test]
+    fn hex_round_trip() {
+        assert_eq!(parse_hex("#B88C8C"), Some(0xB88C8C));
+        assert_eq!(parse_hex("b88c8c"), Some(0xB88C8C));
+        assert_eq!(parse_hex("#fff"), Some(0xFFFFFF));
+        assert_eq!(parse_hex("#12345"), None);
+        assert_eq!(parse_hex("zzzzzz"), None);
+        assert_eq!(parse_hex("+12345"), None);
+        assert_eq!(hex(0xB88C8C), "#B88C8C");
+        assert_eq!(mix(0x000000, 0xFFFFFF, 0.5), 0x808080);
+    }
 }

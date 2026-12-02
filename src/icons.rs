@@ -168,3 +168,134 @@ pub fn check(path: &mut Path, x: f32, y: f32, size: f32, width: f32) {
     ];
     path.stroke_polyline(&pts, false, width);
 }
+
+/// Chevron rotated by `angle` radians (0 = ">", PI/2 = "v").
+pub fn chevron_rotated(path: &mut Path, cx: f32, cy: f32, scale: f32, angle: f32) {
+    let (s, c) = angle.sin_cos();
+    let map = |x: f32, y: f32| {
+        let dx = (x - CHEVRON_CENTER.0) * scale;
+        let dy = (y - CHEVRON_CENTER.1) * scale;
+        (cx + dx * c - dy * s, cy + dx * s + dy * c)
+    };
+    add_polygon(path, &CHEVRON, &map);
+}
+
+/// The red "delete" cross from the mockup, centered at (cx, cy).
+const DELETE_X: [(f32, f32); 12] = [
+    (1145.78, 524.84),
+    (1156.203, 514.417),
+    (1170.511, 528.725),
+    (1184.819, 514.417),
+    (1195.242, 524.84),
+    (1180.934, 539.148),
+    (1194.752, 552.966),
+    (1184.329, 563.389),
+    (1170.511, 549.571),
+    (1156.693, 563.389),
+    (1146.27, 552.966),
+    (1160.088, 539.148),
+];
+const DELETE_X_CENTER: (f32, f32) = (1170.511, 538.903);
+
+pub fn delete_cross(path: &mut Path, cx: f32, cy: f32, scale: f32) {
+    let map = |x: f32, y: f32| {
+        (
+            cx + (x - DELETE_X_CENTER.0) * scale,
+            cy + (y - DELETE_X_CENTER.1) * scale,
+        )
+    };
+    add_polygon(path, &DELETE_X, &map);
+}
+
+/// Six-dot drag handle centered at (cx, cy); dot radius 4.13 design units.
+pub fn handle_dots(path: &mut Path, cx: f32, cy: f32, scale: f32) {
+    for (dx, dy) in [
+        (-11.775, -16.05),
+        (11.775, -16.05),
+        (-11.775, 0.0),
+        (11.775, 0.0),
+        (-11.775, 16.05),
+        (11.775, 16.05),
+    ] {
+        path.circle(cx + dx * scale, cy + dy * scale, (4.13 * scale).max(0.8));
+    }
+}
+
+/// Thin "x" (close button) of `size` pixels, stroke `width`.
+pub fn close_cross(path: &mut Path, cx: f32, cy: f32, size: f32, width: f32) {
+    let h = size / 2.0;
+    path.stroke_polyline(&[pt(cx - h, cy - h), pt(cx + h, cy + h)], false, width);
+    path.stroke_polyline(&[pt(cx - h, cy + h), pt(cx + h, cy - h)], false, width);
+}
+
+/// Pencil (edit) icon centered at (cx, cy). `vertical`: tip down.
+pub fn pencil(path: &mut Path, cx: f32, cy: f32, scale: f32, vertical: bool) {
+    if vertical {
+        // Body, rounded cap, tip (theme editor mockup), centered at 2396.775, 986.3.
+        let (ox, oy) = (2396.775, 986.3);
+        let m = |x: f32, y: f32| (cx + (x - ox) * scale, cy + (y - oy) * scale);
+        add_polygon(
+            path,
+            &[
+                (2387.964, 962.966),
+                (2405.585, 962.966),
+                (2405.585, 1008.082),
+                (2387.964, 1008.082),
+            ],
+            &m,
+        );
+        let mut cap = vec![(2387.964, 961.562), (2405.585, 961.562)];
+        for k in 0..=8 {
+            let a = (k as f32 / 8.0) * std::f32::consts::PI;
+            cap.push((2396.775 + 8.81 * a.cos(), 956.573 - 8.81 * a.sin()));
+        }
+        add_polygon(path, &cap, &m);
+        add_polygon(
+            path,
+            &[
+                (2396.775, 1024.864),
+                (2387.964, 1009.604),
+                (2405.585, 1009.604),
+            ],
+            &m,
+        );
+    } else {
+        let (ox, oy) = (1098.4, 1808.6);
+        let m = |x: f32, y: f32| (cx + (x - ox) * scale, cy + (y - oy) * scale);
+        add_polygon(
+            path,
+            &[
+                (1106.69, 1785.832),
+                (1119.151, 1798.292),
+                (1087.248, 1830.194),
+                (1074.788, 1817.734),
+            ],
+            &m,
+        );
+        add_polygon(
+            path,
+            &[
+                (1111.211, 1781.312),
+                (1117.441, 1778.732),
+                (1123.671, 1781.312),
+                (1126.251, 1787.542),
+                (1123.671, 1793.772),
+                (1120.143, 1797.3),
+                (1107.683, 1784.839),
+            ],
+            &m,
+        );
+        add_polygon(
+            path,
+            &[
+                (1069.152, 1835.831),
+                (1071.432, 1827.32),
+                (1073.712, 1818.81),
+                (1079.943, 1825.04),
+                (1086.173, 1831.27),
+                (1077.662, 1833.55),
+            ],
+            &m,
+        );
+    }
+}
