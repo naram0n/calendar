@@ -1170,7 +1170,8 @@ mod tests {
 
     #[test]
     fn readme_sample_parses() {
-        let readme = include_str!("../README.md");
+        // Windows checkouts can have CRLF line ends.
+        let readme = include_str!("../README.md").replace("\r\n", "\n");
         let start = readme
             .find("yearview 2\nset day_counter")
             .expect("sample in README");
