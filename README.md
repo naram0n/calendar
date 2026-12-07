@@ -215,6 +215,13 @@ cargo run --release --example snapshot -- out
 
 The app draws each frame in software into one pixel buffer, then copies it to the window with one `StretchDIBits` call. It draws only after a change (input, resize, a new minute, or an animation frame). A full frame takes about 3 ms at 1920 × 1080 and about 9 ms at 3840 × 2160. The window is per-monitor DPI aware, so text stays sharp on high-DPI screens.
 
+## To do
+
+- [ ] Finalize the name
+- [ ] Scrollbars
+- [ ] Clearer exit and delete icons
+- [ ] UI updating
+
 ## License
 
 The code is under [CC0 1.0 Universal](LICENSE) (public domain dedication). The Optician Sans font keeps its own license, the SIL Open Font License 1.1 (see [assets/OFL.txt](assets/OFL.txt)).
