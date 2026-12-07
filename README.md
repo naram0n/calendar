@@ -5,6 +5,8 @@ A free, open-source calendar for Windows (x64 and x86). It has two views only:
 - **Year view**: all days of the year on one screen, in a 31 × 12 grid. Each square is one day. The year view has two modes: **Home** and **Habit chart**.
 - **Day view**: a 24-hour timeline for one day, with events.
 
+US federal holidays, well-known world holidays and a few fun pseudo-holidays are built in. Birthdays, bills and your own events get their own colors, and a habit chart tracks daily habits.
+
 The app is written in Rust. It uses **no external crates**: only the Rust standard library and the Win32 API. All text uses the [Optician Sans](https://optician-sans.com) font, which is built into the program.
 
 ![Year view](docs/year-view.png)
@@ -39,6 +41,8 @@ The selected day shows as a tilted card. Days before today have a dark shade.
 
 The date shows the selected day. Under it is the time (or the day counter, for example `167/365`). **Notifications** lists the next events; click one to open it.
 
+![Types menu](docs/types-menu.png)
+
 Each day also gets the color of its special type, and an event with no type adds its own color. When several colors apply to one day, the cell splits into horizontal bands: types in list order, then events with no type.
 
 | Action | How |
@@ -61,6 +65,8 @@ Holidays are built in as all-day events, so they also show in the day view:
 The app adds them once for each year you look at. Delete one (red **×** in the day view) and it is gone from every year and does not come back. Delete or uncheck a whole type to remove or hide its list. Weekends are not a type: the **Shade weekends** setting shades them. Files from older versions lose their Weekends type on load.
 
 ### Habit chart
+
+![Habit chart](docs/habit-chart.png)
 
 Each day shows the mark of each visible habit: **Yes** fills the square, **Sorta** fills half (a triangle), **No** leaves it empty. More than one visible habit splits the square into strips.
 

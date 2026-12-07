@@ -122,9 +122,13 @@ fn sample_store() -> Store {
         ev(&mut s, d(m, dd), 0, 1440, title, |e| e.kind = Some(kind));
     }
     // Habit marks like the habit chart mockup.
-    let h = s.habits[0].id;
+    let (h, h2) = (s.habits[0].id, s.habits[1].id);
     let mut k = d(1, 1);
     while k < d(6, 16) {
+        // Habit 2: weekdays from March.
+        if k >= d(3, 1) && k.weekday() < 5 {
+            s.set_mark(h2, k, Some(Mark::Yes));
+        }
         let m = match (k.month, k.day) {
             (2, 3) | (3, 4) | (4, 6) | (4, 12) | (2, 26) => Mark::Sorta,
             (2, 6..=21) => Mark::No,
