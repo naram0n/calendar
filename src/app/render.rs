@@ -3,14 +3,13 @@
 
 use super::{
     duration_label, App, Drag, EvBox, EventPart, Hit, Item, Mode, Panel, Ui, View, CARD_ANGLE,
+    TICKER_GAP,
 };
 use crate::canvas::{rgb, Canvas, Color, Rect};
-use crate::date::{
-    days_in_month, days_in_year, format_mdy_short, format_time, Date, MONTH_SHORT, WEEKDAY_SHORT,
-};
+use crate::date::{days_in_month, days_in_year, format_time, Date, MONTH_SHORT, WEEKDAY_SHORT};
 use crate::icons;
-use crate::layout::{IconKind, Layout};
-use crate::raster::{pt, Path, Pt};
+use crate::layout::{icon_dx, IconKind, Layout};
+use crate::raster::{pt, Path};
 use crate::store::{Event, Mark, MIN_DURATION};
 use crate::text::{Align, Text};
 use crate::theme::{Palette, Rgb};
@@ -65,6 +64,35 @@ fn pill(
     t.draw_centered(c, label, r, size, if active { pal.front } else { pal.text });
 }
 
+/// Draws `s` from (x, baseline) at `size`, at most `max_w` wide: as is when
+/// it fits, else moved left by `scroll` px like a ticker (a second copy
+/// follows it), or cut with "..." when there is no scroll.
+fn draw_title(
+    c: &mut Canvas,
+    t: &mut Text,
+    clip: Rect,
+    s: &str,
+    (x, base, size, max_w): (f32, f32, f32, f32),
+    scroll: Option<f32>,
+    color: Color,
+) {
+    let w = t.width(s, size);
+    match scroll {
+        Some(off) if w > max_w => {
+            // Same strip as `App::title_band`, which partial redraws cover.
+            let band = Rect::new(x, base - size * 1.2, x + max_w, base + size * 0.4);
+            c.set_clip(clip.intersect(&band));
+            t.draw(c, s, x - off, base, size, color);
+            t.draw(c, s, x - off + w + size * TICKER_GAP, base, size, color);
+            c.set_clip(clip);
+        }
+        _ => {
+            let s = t.ellipsize(s, size, max_w);
+            t.draw(c, &s, x, base, size, color);
+        }
+    }
+}
+
 fn hover_disc(c: &mut Canvas, pal: &Palette, r: Rect) {
     c.fill_circle(r.cx(), r.cy(), r.w().min(r.h()) * 0.45, pal.hover);
 }
@@ -74,6 +102,30 @@ fn rot(cx: f32, cy: f32, sin: f32, cos: f32, x: f32, y: f32) -> (f32, f32) {
     (cx + x * cos - y * sin, cy + x * sin + y * cos)
 }
 
+/// A shape inside a day cell, in fractions of the cell (0..1).
+#[derive(Clone, Copy)]
+pub(super) enum Paint {
+    /// Rectangle x0, y0, x1, y1.
+    Band(f32, f32, f32, f32),
+    /// Habit "sorta": the upper-left half of the strip x0..x1.
+    Tri(f32, f32),
+}
+
+/// Tilt direction of the selected-day card: 1.0 (left) or -1.0 (right).
+/// Looks random but is fixed per date (splitmix64 of the day number), so a
+/// day keeps its tilt across frames and restarts.
+pub(super) fn card_tilt(d: Date) -> f32 {
+    let mut x = (d.to_days() as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    if x & 1 == 0 {
+        1.0
+    } else {
+        -1.0
+    }
+}
+
 impl App {
     pub(super) fn render_frame(&mut self) {
         let pal = self.palette();
@@ -81,7 +133,10 @@ impl App {
         self.canvas.reset_clip();
         self.canvas.clear(pal.back);
         self.draw_header(&pal, &l);
+        // A redraw of the title strip alone never reaches the grid.
+        let grid_top = l.grid().y0.min(l.day_grid().y0) - l.d(60.0);
         match self.view {
+            _ if self.canvas.limit_bottom() < grid_top => {}
             View::Year => self.draw_year(&pal, &l),
             View::Day => self.draw_day(&pal, &l),
         }
@@ -110,9 +165,11 @@ impl App {
         let mode = self.mode;
         let view = self.view;
         let menu_open = matches!(self.panel, Some(Panel::SpecialMenu | Panel::HabitMenu));
-        let title_hover = matches!(hover, Hit::Title | Hit::MenuTitle);
+        // An open menu draws its own title (and hover) over the header's.
+        let title_hover = matches!(hover, Hit::Title | Hit::MenuTitle) && !menu_open;
         let title_rect = self.title_rect();
-        let date_label = format_mdy_short(self.selected);
+        let title = self.title_text();
+        let (title_max, scroll) = (self.title_max_w(), self.title_scroll());
         let clock = if self.store.settings.day_counter {
             format!(
                 "{}/{}",
@@ -122,14 +179,15 @@ impl App {
         } else {
             format_time(self.now_min, self.store.settings.military)
         };
-        let mode_title = self.mode_title();
-        let labels: Vec<&'static str> = (0..3).map(|i| self.button_label(i)).collect();
+        let buttons = self.buttons();
+        let labels: Vec<&'static str> = buttons.iter().map(|&i| self.button_label(i)).collect();
         let active = [
-            matches!(self.panel, Some(Panel::Notifications | Panel::UpdateChart))
-                || (mode == Mode::Special && matches!(self.panel, Some(Panel::EventForm(_)))),
+            matches!(self.panel, Some(Panel::Notifications | Panel::UpdateChart)),
             matches!(self.panel, Some(Panel::Themes | Panel::ThemeEditor(_))),
             self.panel == Some(Panel::Settings),
+            matches!(self.panel, Some(Panel::EventForm(_))),
         ];
+        let date_chevron = self.menu_chevron_rect().filter(|_| !menu_open);
         let (c, t) = (&mut self.canvas, &mut self.text);
 
         // Middle band, then the front surface with the tab curve.
@@ -173,39 +231,43 @@ impl App {
         if title_hover {
             c.fill_round_rect(title_rect, l.d(24.0), pal.hover);
         }
-        if view == View::Day || mode == Mode::Home {
+        // An open menu covers the title; it would peek out above it.
+        if !menu_open {
+            if let Some(r) = date_chevron {
+                let mut p = Path::new();
+                icons::chevron_rotated(&mut p, r.cx(), r.cy(), l.s, 0.0);
+                c.fill_path(&p, pal.text);
+            }
             let (x, base) = l.date_origin();
-            t.draw(c, &date_label, x, base, l.date_size(), pal.text);
+            let full = Rect::new(0.0, 0.0, l.w, l.h);
+            let size = l.date_size();
+            draw_title(
+                c,
+                t,
+                full,
+                &title,
+                (x, base, size, title_max),
+                scroll,
+                pal.text,
+            );
             if view == View::Year {
                 let (x, base) = l.clock_origin();
                 t.draw(c, &clock, x, base, l.clock_size(), pal.muted);
             }
-        } else {
-            if !menu_open {
-                let (cx, cy) = l.mode_chevron();
-                let mut p = Path::new();
-                icons::chevron_rotated(&mut p, cx, cy, l.s, 0.0);
-                c.fill_path(&p, pal.text);
-            }
-            let (x, base) = l.mode_title_origin();
-            t.draw(c, mode_title, x, base, l.mode_title_size(), pal.text);
-            let (x, base) = l.mode_clock_origin();
-            t.draw(c, &clock, x, base, l.clock_size(), pal.muted);
         }
 
         // Mode icons: the active one is filled (or bold).
         for (icon, im) in [
-            (IconKind::Home, Mode::Home),
-            (IconKind::Star, Mode::Special),
+            (IconKind::Star, Mode::Home),
             (IconKind::Refresh, Mode::Habit),
         ] {
             if hover == Hit::Mode(im) {
                 hover_disc(c, pal, l.icon_hit(icon));
             }
-            let map = |x: f32, y: f32| (l.rx(x), l.y(y));
+            let dx = icon_dx(icon);
+            let map = |x: f32, y: f32| (l.rx(x + dx), l.y(y));
             let mut p = Path::new();
             match icon {
-                IconKind::Home => icons::home(&mut p, &map),
                 IconKind::Star => icons::star(&mut p, &map),
                 IconKind::Refresh => icons::refresh(&mut p, &map),
             }
@@ -220,7 +282,7 @@ impl App {
             }
         }
 
-        for (i, label) in labels.iter().enumerate() {
+        for (&i, label) in buttons.iter().zip(&labels) {
             pill(
                 c,
                 t,
@@ -260,22 +322,63 @@ impl App {
         out
     }
 
-    /// Solid background of a day cell (before the past shade).
-    fn cell_fill(&self, pal: &Palette, d: Date, day_events: &[&Event]) -> Color {
+    /// What covers a day cell (before the past shade), in fractions of the
+    /// cell, so the grid and the tilted card draw the same thing.
+    fn day_paint(
+        &self,
+        pal: &Palette,
+        d: Date,
+        day_events: &[&Event],
+        habits: &[(u32, Rgb)],
+    ) -> Vec<(Paint, Color)> {
         match self.mode {
+            // One horizontal band per type that applies, in list order, then
+            // one per color of events with no type; a day with none of these
+            // gets the weekend shade if that is on.
             Mode::Home => {
-                if self.store.settings.shade_weekends && d.is_weekend() {
-                    pal.weekend
-                } else {
-                    pal.front
+                let mut colors: Vec<Rgb> = self.store.special_colors(day_events).collect();
+                for e in day_events {
+                    let untyped = e.kind.and_then(|k| self.store.type_index(k)).is_none();
+                    let c = self.store.event_color(e);
+                    if untyped && !colors.contains(&c) {
+                        colors.push(c);
+                    }
                 }
+                if colors.is_empty() {
+                    return if self.store.settings.shade_weekends && d.is_weekend() {
+                        vec![(Paint::Band(0.0, 0.0, 1.0, 1.0), pal.weekend)]
+                    } else {
+                        Vec::new()
+                    };
+                }
+                let n = colors.len() as f32;
+                colors
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, c)| {
+                        (
+                            Paint::Band(0.0, i as f32 / n, 1.0, (i + 1) as f32 / n),
+                            rgb(c),
+                        )
+                    })
+                    .collect()
             }
-            Mode::Special => self
-                .store
-                .special_color(d, day_events)
-                .map(rgb)
-                .unwrap_or(pal.front),
-            Mode::Habit => pal.front,
+            // One vertical strip per habit: full for Yes, a triangle for Sorta.
+            Mode::Habit => {
+                let n = habits.len() as f32;
+                habits
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &(hid, color))| {
+                        let (x0, x1) = (i as f32 / n, (i + 1) as f32 / n);
+                        match self.store.mark(hid, d)? {
+                            Mark::Yes => Some((Paint::Band(x0, 0.0, x1, 1.0), rgb(color))),
+                            Mark::Sorta => Some((Paint::Tri(x0, x1), rgb(color))),
+                            Mark::No => None,
+                        }
+                    })
+                    .collect()
+            }
         }
     }
 
@@ -300,8 +403,7 @@ impl App {
         // Backgrounds and marks for every day.
         let mut fills: Vec<(Rect, Color)> = Vec::with_capacity(372);
         let mut tris: Vec<(Path, Color)> = Vec::new();
-        let mut dots: Vec<(f32, f32, Color)> = Vec::new();
-        let mut sel_fill = pal.front;
+        let mut sel_paint = Vec::new();
         for row in 0..12 {
             let month = row as u8 + 1;
             for col in 0..days_in_month(year, month) as usize {
@@ -310,39 +412,24 @@ impl App {
                 };
                 let r = cell(row, col);
                 let evs = &per_day[d.ordinal() as usize - 1];
-                let fill = self.cell_fill(pal, d, evs);
+                let paint = self.day_paint(pal, d, evs, &habits);
+                // Rounded so neighbouring strips meet without seams.
+                let x = |f: f32| (r.x0 + r.w() * f).round();
+                let y = |f: f32| (r.y0 + r.h() * f).round();
+                for &(p, color) in &paint {
+                    match p {
+                        Paint::Band(x0, y0, x1, y1) => {
+                            fills.push((Rect::new(x(x0), y(y0), x(x1), y(y1)), color))
+                        }
+                        Paint::Tri(x0, x1) => {
+                            let mut p = Path::new();
+                            p.polygon(&[pt(x(x0), r.y1), pt(x(x0), r.y0), pt(x(x1), r.y0)]);
+                            tris.push((p, color));
+                        }
+                    }
+                }
                 if d == sel {
-                    sel_fill = fill;
-                }
-                if fill != pal.front {
-                    fills.push((r, fill));
-                }
-                match mode {
-                    Mode::Habit if !habits.is_empty() => {
-                        let n = habits.len() as f32;
-                        for (i, &(hid, color)) in habits.iter().enumerate() {
-                            let x0 = (r.x0 + r.w() * i as f32 / n).round();
-                            let x1 = (r.x0 + r.w() * (i + 1) as f32 / n).round();
-                            match self.store.mark(hid, d) {
-                                Some(Mark::Yes) => {
-                                    fills.push((Rect::new(x0, r.y0, x1, r.y1), rgb(color)))
-                                }
-                                Some(Mark::Sorta) => {
-                                    let mut p = Path::new();
-                                    p.polygon(&[pt(x0, r.y1), pt(x0, r.y0), pt(x1, r.y0)]);
-                                    tris.push((p, rgb(color)));
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    Mode::Home => {
-                        for (i, e) in evs.iter().take(3).enumerate() {
-                            let cx = r.x0 + l.d(16.0) + i as f32 * l.d(20.0);
-                            dots.push((cx, r.y0 + l.d(58.0), rgb(self.store.event_color(e))));
-                        }
-                    }
-                    _ => {}
+                    sel_paint = paint;
                 }
             }
         }
@@ -397,7 +484,7 @@ impl App {
             );
         }
 
-        // Labels and event dots.
+        // Labels.
         let size = l.d(36.0);
         for row in 0..12 {
             let month = row as u8 + 1;
@@ -436,11 +523,6 @@ impl App {
                 Align::Center,
             );
         }
-        let dot_r = l.d(7.0).max(1.5);
-        for (cx, cy, color) in dots {
-            c.fill_circle(cx, cy, dot_r, color);
-            ring(c, cx, cy, dot_r, lw.min(dot_r * 0.5), pal.text);
-        }
 
         // Today's outline when another day is selected.
         if today.year == year && today != sel {
@@ -456,22 +538,41 @@ impl App {
         // The selected day: a tilted card.
         let r = cell(sel.month as usize - 1, sel.day as usize - 1);
         let p = self.card_progress();
-        self.draw_card(pal, l, r, sel, sel_fill, p);
+        self.draw_card(pal, l, r, sel, &sel_paint, p);
     }
 
-    fn draw_card(&mut self, pal: &Palette, l: &Layout, r: Rect, d: Date, fill: Color, p: f32) {
-        let angle = CARD_ANGLE * p;
+    fn draw_card(
+        &mut self,
+        pal: &Palette,
+        l: &Layout,
+        r: Rect,
+        d: Date,
+        paint: &[(Paint, Color)],
+        p: f32,
+    ) {
+        let angle = CARD_ANGLE * p * card_tilt(d);
         let (sin, cos) = angle.sin_cos();
         let (cx, cy) = (r.cx(), r.cy());
         let (hw, hh) = (r.w() / 2.0, r.h() / 2.0);
-        let corners = |ex: f32| -> Vec<Pt> {
-            [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
-                .iter()
-                .map(|&(sx, sy)| {
-                    let (x, y) = rot(cx, cy, sin, cos, sx * (hw + ex), sy * (hh + ex));
-                    pt(x, y)
-                })
-                .collect()
+        // A point given in fractions of the card, rotated with it.
+        let at = |fx: f32, fy: f32, ex: f32| {
+            let (x, y) = rot(
+                cx,
+                cy,
+                sin,
+                cos,
+                (fx * 2.0 - 1.0) * (hw + ex),
+                (fy * 2.0 - 1.0) * (hh + ex),
+            );
+            pt(x, y)
+        };
+        let corners = |ex: f32| {
+            vec![
+                at(0.0, 0.0, ex),
+                at(1.0, 0.0, ex),
+                at(1.0, 1.0, ex),
+                at(0.0, 1.0, ex),
+            ]
         };
         let border = l.d(5.0).max(2.0);
         let c = &mut self.canvas;
@@ -480,7 +581,24 @@ impl App {
         c.fill_path(&outer, pal.text);
         let mut inner = Path::new();
         inner.polygon(&corners(0.0));
-        c.fill_path(&inner, fill);
+        c.fill_path(&inner, pal.front);
+        // The day's bands, habit marks or weekend shade, same as its cell.
+        for &(shape, color) in paint {
+            let pts = match shape {
+                Paint::Band(x0, y0, x1, y1) => {
+                    vec![
+                        at(x0, y0, 0.0),
+                        at(x1, y0, 0.0),
+                        at(x1, y1, 0.0),
+                        at(x0, y1, 0.0),
+                    ]
+                }
+                Paint::Tri(x0, x1) => vec![at(x0, 1.0, 0.0), at(x0, 0.0, 0.0), at(x1, 0.0, 0.0)],
+            };
+            let mut s = Path::new();
+            s.polygon(&pts);
+            c.fill_path(&s, color);
+        }
         let grow = 1.0 + 0.4 * p;
         let size = l.d(36.0) * grow;
         let t = &mut self.text;
@@ -599,7 +717,7 @@ impl App {
             let y0 = (grid.y0 + g.row_h * hour as f32).round();
             let y1 = (grid.y0 + g.row_h * (hour + 1) as f32).round();
             if hour % 2 == 1 {
-                c.fill_rect(Rect::new(grid.x0, y0, grid.x1, y1), pal.weekend);
+                c.fill_rect(Rect::new(grid.x0, y0, grid.x1, y1), pal.stripe);
             }
             let label = format_time(hour * 60, mil);
             t.draw_aligned(
@@ -788,6 +906,17 @@ impl App {
                     align,
                 } => {
                     t.draw_aligned(c, s, *x, *base, *size, *color, *align);
+                }
+                Item::Title {
+                    s,
+                    x,
+                    base,
+                    size,
+                    max_w,
+                    scroll,
+                } => {
+                    let geom = (*x, *base, *size, *max_w);
+                    draw_title(c, t, base_clip, s, geom, *scroll, pal.text);
                 }
                 Item::Caret { x, base, size } => {
                     let cap = t.cap(*size);

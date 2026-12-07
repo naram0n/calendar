@@ -671,6 +671,14 @@ unsafe fn tray_menu(hwnd: HWND) {
 unsafe fn apply(hwnd: HWND, r: Response) {
     if r.repaint {
         InvalidateRect(hwnd, null(), 0);
+    } else if let Some((left, top, right, bottom)) = r.repaint_rect {
+        let rc = RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        InvalidateRect(hwnd, &rc, 0);
     }
     match r.capture {
         Some(true) => {
@@ -1577,17 +1585,17 @@ mod tests {
         };
         let screen =
             |(x, y): (f32, f32)| lp(x as i32 + WINDOW_ORIGIN.0, y as i32 + WINDOW_ORIGIN.1);
-        // Special view, then back home.
+        // The star icon (Home), twice.
         at(WM_MOUSEMOVE, 0, icon(IconKind::Star));
         msg(WM_SETCURSOR, 0x1000, HTCLIENT as LPARAM);
         at(WM_LBUTTONDOWN, 1, icon(IconKind::Star));
         at(WM_LBUTTONUP, 0, icon(IconKind::Star));
         lazy(|a| {
-            assert_eq!(a.mode(), Mode::Special);
+            assert_eq!(a.mode(), Mode::Home);
             (WM_PAINT, 0, 0)
         });
-        at(WM_LBUTTONDOWN, 1, icon(IconKind::Home));
-        at(WM_LBUTTONUP, 0, icon(IconKind::Home));
+        at(WM_LBUTTONDOWN, 1, icon(IconKind::Star));
+        at(WM_LBUTTONUP, 0, icon(IconKind::Star));
         // The wheel moves one day (wheel down = next day).
         lazy(move |a| (WM_MOUSEWHEEL, 0xFF88usize << 16, screen(grid_center(a))));
         lazy(|a| {

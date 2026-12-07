@@ -98,6 +98,9 @@ pub enum Cursor {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Response {
     pub repaint: bool,
+    /// Repaint only this area (x0, y0, x1, y1 in pixels); used when only the
+    /// title ticker moved. Ignored when `repaint` is set.
+    pub repaint_rect: Option<(i32, i32, i32, i32)>,
     /// `Some(true)`: capture the mouse; `Some(false)`: release it.
     pub capture: Option<bool>,
 }

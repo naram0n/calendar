@@ -11,7 +11,6 @@ pub const DESIGN_H: f32 = 2160.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IconKind {
-    Home,
     Star,
     Refresh,
 }
@@ -74,19 +73,10 @@ impl Layout {
     pub fn clock_size(&self) -> f32 {
         self.d(71.0)
     }
-    /// "Special view" / "Habit chart" title: left x, baseline.
-    pub fn mode_title_origin(&self) -> (f32, f32) {
-        (self.lx(240.591), self.y(392.283))
-    }
-    pub fn mode_title_size(&self) -> f32 {
-        self.d(130.0)
-    }
-    pub fn mode_clock_origin(&self) -> (f32, f32) {
-        (self.lx(240.591), self.y(478.662))
-    }
-    /// Center of the ">" chevron before the mode title.
-    pub fn mode_chevron(&self) -> (f32, f32) {
-        (self.lx(168.758), self.y(351.647))
+    /// Center x of the ">" before the big title (the app sets its y from
+    /// the font's digit height).
+    pub fn date_chevron_x(&self) -> f32 {
+        self.lx(168.758)
     }
 
     /// Day view: the 24-hour timeline grid.
@@ -116,13 +106,16 @@ impl Layout {
         Rect::xywh(r.cx() - size / 2.0, r.cy() - size / 2.0, size, size)
     }
 
-    /// Pill button `i` (0 = Notifications, 1 = Themes, 2 = Settings).
+    /// Pill button `i` (0 = Notifications / Update chart, 1 = Themes,
+    /// 2 = Settings, 3 = Add/Edit). Four slots, Add/Edit leftmost, filling
+    /// the space the removed Home icon left; the right edge is the mockup's.
     pub fn button(&self, i: usize) -> Rect {
-        let x0 = [2271.602, 2756.468, 3241.335][i.min(2)];
+        const W: f32 = 381.0;
+        let x0 = [2424.678, 2858.519, 3292.36, 1990.837][i.min(3)];
         Rect::new(
             self.rx(x0),
             self.y(322.849),
-            self.rx(x0 + 432.025),
+            self.rx(x0 + W),
             self.y(413.299),
         )
     }
@@ -171,13 +164,24 @@ impl Layout {
     }
 }
 
-/// Icon bounds in design units, from the mockup.
-pub fn icon_design_bounds(icon: IconKind) -> (f32, f32, f32, f32) {
+/// How far an icon's mockup path is moved along x (design units): the
+/// star sits where the removed Home icon was, the refresh icon where the
+/// star was (centers 1645.376, 1868.085 and 2078.568 in the mockup).
+pub fn icon_dx(icon: IconKind) -> f32 {
     match icon {
-        IconKind::Home => (1604.667, 333.2, 1686.084, 404.349),
+        IconKind::Star => 1645.376 - 1868.085,
+        IconKind::Refresh => 1868.085 - 2078.568,
+    }
+}
+
+/// Icon bounds in design units, after the shift.
+pub fn icon_design_bounds(icon: IconKind) -> (f32, f32, f32, f32) {
+    let (x0, y0, x1, y1) = match icon {
         IconKind::Star => (1822.497, 317.636, 1913.672, 404.349),
         IconKind::Refresh => (2023.263, 313.021, 2133.873, 420.854),
-    }
+    };
+    let dx = icon_dx(icon);
+    (x0 + dx, y0, x1 + dx, y1)
 }
 
 #[cfg(test)]
@@ -203,12 +207,15 @@ mod tests {
         // Right-anchored items stay inside the window and do not overlap
         // left-anchored ones.
         assert!(wide.button(2).x1 <= 3000.0);
-        assert!(wide.icon_rect(IconKind::Home).x0 > wide.lx(1708.0));
+        assert!(wide.icon_rect(IconKind::Star).x0 > wide.lx(1708.0));
+        // Icons and the four buttons do not overlap.
+        assert!(wide.icon_hit(IconKind::Refresh).x1 < wide.button(3).x0);
+        assert!(wide.button(3).x1 < wide.button(0).x0);
         let tall = Layout::new(1000, 1500);
         assert!((tall.s - 1000.0 / 3840.0).abs() < 1e-6);
         let g = tall.grid();
         assert!(g.h() > g.w() * 0.4, "grid fills the extra height");
-        assert!((tall.button(0).x0 - tall.lx(2271.602)).abs() < 1e-3);
+        assert!((tall.button(0).x0 - tall.lx(2424.678)).abs() < 1e-3);
     }
 
     #[test]

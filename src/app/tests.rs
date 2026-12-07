@@ -1,7 +1,6 @@
 use super::*;
 use crate::input::{Button, Input, Key, Mods};
 use crate::layout::IconKind;
-use crate::store::Rule;
 
 fn today() -> Date {
     Date::new(2027, 6, 16).unwrap()
@@ -101,6 +100,12 @@ fn icon(a: &mut App, k: IconKind) {
     click(a, r.cx(), r.cy());
 }
 
+/// Opens the special types menu with the ">" before the date.
+fn types_menu(a: &mut App) {
+    let r = a.menu_chevron_rect().expect("chevron");
+    click(a, r.cx(), r.cy());
+}
+
 fn button(a: &mut App, i: usize) {
     let r = a.layout().button(i);
     click(a, r.cx(), r.cy());
@@ -188,13 +193,17 @@ fn past_days_are_shaded_and_weekends_follow_the_setting() {
     };
     let past = pick(&mut a, d(6, 14)); // Monday
     let future = pick(&mut a, d(6, 22)); // Tuesday
-    let weekend = pick(&mut a, d(6, 19)); // Saturday
+    let weekend = pick(&mut a, d(6, 26)); // Saturday
     assert_eq!(future, 0xB3B3B3);
     assert!(past < future, "{past:06x}");
-    assert_ne!(weekend, future);
+    assert_eq!(weekend, 0x868686, "25% darker than the background");
     a.store_mut().settings.shade_weekends = false;
     a.invalidate();
-    assert_eq!(pick(&mut a, d(6, 19)), 0xB3B3B3);
+    assert_eq!(pick(&mut a, d(6, 26)), 0xB3B3B3);
+    // A weekend with a type shows the type color, not the shade.
+    a.store_mut().settings.shade_weekends = true;
+    a.invalidate();
+    assert_eq!(pick(&mut a, d(6, 19)) & 0xFF_FFFF, 0xB88C8C); // Juneteenth, Saturday
 }
 
 #[test]
@@ -258,30 +267,41 @@ fn keyboard_moves_the_selection() {
 #[test]
 fn mode_icons_change_the_view_and_the_first_button() {
     let mut a = app();
-    icon(&mut a, IconKind::Star);
+    // Home has Add/Edit as a fourth button.
     assert_eq!(
-        (a.mode(), a.button_label(0), a.mode_title()),
-        (Mode::Special, "Add/Edit", "Special view")
+        (a.buttons(), a.button_label(3)),
+        (&[0, 1, 2, 3][..], "Add/Edit")
     );
     icon(&mut a, IconKind::Refresh);
     assert_eq!(
-        (a.mode(), a.button_label(0), a.mode_title()),
-        (Mode::Habit, "Update chart", "Habit chart")
+        (a.mode(), a.button_label(0), a.title_text()),
+        (Mode::Habit, "Update chart", "Habit 1".to_string())
     );
     key(&mut a, Key::Right);
-    icon(&mut a, IconKind::Home);
+    icon(&mut a, IconKind::Star);
     assert_eq!((a.mode(), a.selected()), (Mode::Home, d(6, 17)));
     // Home again goes back to today.
-    icon(&mut a, IconKind::Home);
+    icon(&mut a, IconKind::Star);
     assert_eq!(a.selected(), today());
     render_ok(&mut a);
 }
 
 #[test]
-fn title_opens_the_day_and_returns() {
+fn title_opens_the_types_menu_and_day_title_returns() {
     let mut a = app();
     let (x, y) = a.layout().date_origin();
+    // The date and the ">" before it are one click area for the types menu.
     click(&mut a, x + 40.0, y - 40.0);
+    assert_eq!(
+        (a.view(), a.panel()),
+        (View::Year, Some(Panel::SpecialMenu))
+    );
+    click_hit(&mut a, Hit::MenuTitle);
+    assert_eq!(a.panel(), None);
+    types_menu(&mut a);
+    assert_eq!(a.panel(), Some(Panel::SpecialMenu));
+    key(&mut a, Key::Escape);
+    key(&mut a, Key::Enter);
     assert_eq!(a.view(), View::Day);
     click(&mut a, x + 40.0, y - 40.0);
     assert_eq!(a.view(), View::Year);
@@ -305,13 +325,12 @@ fn title_opens_the_day_and_returns() {
 fn menu_title_opens_and_closes_the_drop_down() {
     let mut a = app();
     icon(&mut a, IconKind::Star);
-    let (x, y) = a.layout().mode_title_origin();
-    click(&mut a, x + 50.0, y - 30.0);
+    types_menu(&mut a);
     assert_eq!(a.panel(), Some(Panel::SpecialMenu));
     click_hit(&mut a, Hit::MenuTitle);
     assert_eq!(a.panel(), None);
     icon(&mut a, IconKind::Refresh);
-    click(&mut a, x + 50.0, y - 30.0);
+    types_menu(&mut a);
     assert_eq!(a.panel(), Some(Panel::HabitMenu));
     // A click outside closes it.
     click(&mut a, 1900.0, 1070.0);
@@ -322,8 +341,7 @@ fn menu_title_opens_and_closes_the_drop_down() {
 fn special_menu_rows_toggle_recolor_rename_delete_and_add() {
     let mut a = app();
     icon(&mut a, IconKind::Star);
-    let (x, y) = a.layout().mode_title_origin();
-    click(&mut a, x + 50.0, y - 30.0);
+    types_menu(&mut a);
     let first = a.store().types[0].id;
     click_hit(&mut a, Hit::RowCheck(0));
     assert!(!a.store().types[0].visible);
@@ -382,8 +400,7 @@ fn special_menu_rows_toggle_recolor_rename_delete_and_add() {
 fn rows_reorder_with_the_handle() {
     let mut a = app();
     icon(&mut a, IconKind::Star);
-    let (x, y) = a.layout().mode_title_origin();
-    click(&mut a, x + 50.0, y - 30.0);
+    types_menu(&mut a);
     let ids: Vec<u32> = a.store().types.iter().map(|t| t.id).collect();
     let r = hit_rect(&a, Hit::RowHandle(0));
     let pitch = a.layout().d(100.5);
@@ -428,8 +445,7 @@ fn long_lists_scroll_with_the_wheel() {
         a.store_mut().add_type(&format!("Type {i}"));
     }
     icon(&mut a, IconKind::Star);
-    let (x, y) = a.layout().mode_title_origin();
-    click(&mut a, x + 50.0, y - 30.0);
+    types_menu(&mut a);
     let ui = a.panel_ui().unwrap();
     assert!(ui.rect.y1 <= 720.0, "panel fits the window");
     let shown = ui
@@ -437,7 +453,8 @@ fn long_lists_scroll_with_the_wheel() {
         .iter()
         .filter(|(_, h)| matches!(h, Hit::RowCheck(_)))
         .count();
-    assert!(shown < 28);
+    let last = a.store().types.len() - 1;
+    assert!(shown < last + 1);
     let r = ui.rect;
     let before = a.selected();
     assert!(wheel(&mut a, r.cx(), r.cy(), -1.0).repaint);
@@ -461,15 +478,131 @@ fn long_lists_scroll_with_the_wheel() {
         .unwrap()
         .hits
         .iter()
-        .any(|(_, h)| *h == Hit::RowCheck(27)));
+        .any(|(_, h)| *h == Hit::RowCheck(last)));
     render_ok(&mut a);
+}
+
+fn pixel(a: &mut App, x: f32, y: f32) -> u32 {
+    let (px, w, _) = a.frame();
+    px[y as usize * w + x as usize] & 0xFF_FFFF
+}
+
+#[test]
+fn card_tilt_is_random_looking_but_fixed_per_day() {
+    let tilts: Vec<f32> = (0..60)
+        .map(|i| render::card_tilt(today().add_days(i)))
+        .collect();
+    assert!(tilts.contains(&1.0) && tilts.contains(&-1.0));
+    assert!(
+        tilts.windows(2).any(|w| w[0] == w[1]),
+        "not just every other day"
+    );
+    assert_eq!(render::card_tilt(today()), render::card_tilt(today()));
+}
+
+#[test]
+fn selected_card_keeps_the_habit_color() {
+    let mut a = app();
+    icon(&mut a, IconKind::Refresh);
+    assert_eq!(a.mode(), Mode::Habit);
+    // One visible habit fills the whole card.
+    a.store_mut().habits[1].visible = false;
+    let habit = a.store().habits[0].clone();
+    a.store_mut().set_mark(habit.id, today(), Some(Mark::Yes));
+    a.invalidate();
+    let (x, y) = cell_center(&a, today());
+    assert_eq!(a.selected(), today());
+    assert_eq!(pixel(&mut a, x, y), habit.color);
+}
+
+#[test]
+fn several_types_on_one_day_show_as_bands() {
+    let mut a = app();
+    icon(&mut a, IconKind::Star);
+    let day = Date::new(2027, 8, 10).unwrap(); // a future Tuesday, no holiday
+    for kind in [2, 4] {
+        let mut e = Event::new(day, 60, 120);
+        e.kind = Some(kind);
+        a.store_mut().add_event(e);
+    }
+    a.invalidate();
+    let (xs, ys) = a.layout().grid_lines();
+    let (x, y0, y1) = ((xs[9] + xs[10]) / 2.0, ys[7], ys[8]);
+    let color = |k: u32| a.store().types[a.store().type_index(k).unwrap()].color;
+    let (top, bottom) = (color(2), color(4));
+    assert_eq!(pixel(&mut a, x, y0 + (y1 - y0) * 0.3), top);
+    assert_eq!(pixel(&mut a, x, y0 + (y1 - y0) * 0.7), bottom);
+    // An event with no type adds a band of its own color.
+    let mut e = Event::new(day, 300, 360);
+    e.color = Some(0x123456);
+    a.store_mut().add_event(e);
+    a.invalidate();
+    assert_eq!(pixel(&mut a, x, y0 + (y1 - y0) * 0.9), 0x123456);
+}
+
+#[test]
+fn event_form_type_list_fits_and_scrolls() {
+    let mut a = app_at(1280, 720);
+    let mut last = 0;
+    for i in 0..20 {
+        last = a.store_mut().add_type(&format!("Type {i}"));
+    }
+    icon(&mut a, IconKind::Star);
+    button(&mut a, 3);
+    assert!(matches!(a.panel(), Some(Panel::EventForm(_))));
+    let has = |a: &App, k: Option<u32>| {
+        a.panel_ui()
+            .unwrap()
+            .hits
+            .iter()
+            .any(|(_, h)| *h == Hit::FormType(k))
+    };
+    let ui = a.panel_ui().unwrap();
+    assert!(ui.rect.y1 <= 720.0, "form fits the window");
+    assert!(has(&a, None) && !has(&a, Some(last)));
+    let r = hit_rect(&a, Hit::FormType(None));
+    assert!(wheel(&mut a, r.cx(), r.cy(), -1.0).repaint);
+    assert!(!has(&a, None), "the wheel scrolls the type list");
+    for _ in 0..50 {
+        wheel(&mut a, r.cx(), r.cy(), -1.0);
+    }
+    assert!(has(&a, Some(last)));
+    // At the end, one notch back up scrolls at once.
+    assert!(wheel(&mut a, r.cx(), r.cy(), 1.0).repaint);
+    render_ok(&mut a);
+}
+
+#[test]
+fn large_block_text_stays_inside_the_block() {
+    let mut a = app();
+    key(&mut a, Key::Enter);
+    let mut e = Event::new(today(), 5 * 60 + 30, 13 * 60 + 45);
+    e.location = "A long location name that has to wrap".into();
+    a.store_mut().add_event(e);
+    let boxes = a.event_boxes(&a.day_geom());
+    let b = boxes
+        .iter()
+        .find(|b| a.is_large_block(b.rect))
+        .expect("large block");
+    let (lines, _) = a.large_block_lines(b);
+    let size = a.layout().d(31.0);
+    let ev = a.store().event(b.id).unwrap().clone();
+    let time = format!("Time : {}", a.time_label(&ev, b.seg));
+    assert!(
+        a.text.width(&time, size) > b.rect.w(),
+        "case reproduces: one line is too wide"
+    );
+    assert!(lines.iter().any(|(s, _)| s.contains("5:30AM")));
+    for (s, _) in &lines {
+        assert!(a.text.width(s, size) <= b.rect.w(), "{s:?} overflows");
+    }
 }
 
 #[test]
 fn add_edit_in_special_view_makes_a_typed_all_day_event() {
     let mut a = app();
     icon(&mut a, IconKind::Star);
-    button(&mut a, 0);
+    button(&mut a, 3);
     let Some(Panel::EventForm(id)) = a.panel() else {
         panic!("form")
     };
@@ -479,7 +612,7 @@ fn add_edit_in_special_view_makes_a_typed_all_day_event() {
     key(&mut a, Key::Escape);
     assert!(a.store().event(id).is_none());
     assert_eq!(a.panel(), None);
-    button(&mut a, 0);
+    button(&mut a, 3);
     let Some(Panel::EventForm(id)) = a.panel() else {
         panic!("form")
     };
@@ -500,24 +633,10 @@ fn add_edit_in_special_view_makes_a_typed_all_day_event() {
         ("Sam", Some(birthdays), 0, DAY_MINUTES)
     );
     let evs = a.store().events_on(today());
-    assert_eq!(a.store().special_color(today(), &evs), Some(0x6590A6));
+    assert_eq!(a.store().special_colors(&evs).next(), Some(0x6590A6));
     // Again on the same day: the existing event opens.
-    button(&mut a, 0);
+    button(&mut a, 3);
     assert_eq!(a.panel(), Some(Panel::EventForm(id)));
-    // Weekends cannot be picked for an event.
-    let weekends = a
-        .store()
-        .types
-        .iter()
-        .find(|t| t.rule == Rule::Weekends)
-        .unwrap()
-        .id;
-    assert!(a
-        .panel_ui()
-        .unwrap()
-        .hits
-        .iter()
-        .all(|(_, h)| *h != Hit::FormType(Some(weekends))));
     render_ok(&mut a);
 }
 
@@ -559,9 +678,9 @@ fn habit_chart_marks_with_the_dialog_and_keys() {
 #[test]
 fn habit_menu_works_like_the_special_menu() {
     let mut a = app();
+    a.store_mut().remove_habit(2);
     icon(&mut a, IconKind::Refresh);
-    let (x, y) = a.layout().mode_title_origin();
-    click(&mut a, x + 50.0, y - 30.0);
+    types_menu(&mut a);
     assert_eq!(a.panel(), Some(Panel::HabitMenu));
     click_hit(&mut a, Hit::AddNew);
     retype(&mut a, "Read");
@@ -578,17 +697,23 @@ fn habit_menu_works_like_the_special_menu() {
     click_hit(&mut a, Hit::RowSwatch(1));
     click_hit(&mut a, Hit::PickerSwatch(0));
     assert_eq!(a.store().habits[1].color, PICKER_COLORS[0]);
-    // The dialog's habit name cycles through the habits.
+    // The dialog only marks; habits are picked in the habit list.
+    click_hit(&mut a, Hit::Row(1));
+    assert_eq!(a.active_habit(), Some(read));
     key(&mut a, Key::Escape);
     button(&mut a, 0);
-    click_hit(&mut a, Hit::ChartHabit);
-    assert_eq!(a.active_habit(), Some(read));
+    let ui = a.panel_ui().unwrap();
+    let (w, h) = (a.layout().w, a.layout().h);
+    assert!(
+        (ui.rect.cx() - w / 2.0).abs() < 1.0 && (ui.rect.cy() - h / 2.0).abs() < 1.0,
+        "centered"
+    );
     key(&mut a, Key::Char('Y'));
     key(&mut a, Key::Escape);
     key(&mut a, Key::Char('Y'));
     assert_eq!(a.store().mark(read, today()), Some(Mark::Yes));
     // Delete all habits: marks go, keys report.
-    click(&mut a, x + 50.0, y - 30.0);
+    types_menu(&mut a);
     click_hit(&mut a, Hit::RowDelete(1));
     click_hit(&mut a, Hit::RowDelete(0));
     assert!(a.store().habits.is_empty());
@@ -890,6 +1015,15 @@ fn event_form_fields_parse_and_check() {
     let r = hit_rect(&a, Hit::Field(Field::StartTime(id)));
     wheel(&mut a, r.cx(), r.cy(), 1.0);
     assert_eq!((ev(&a).start, ev(&a).end), (13 * 60, 14 * 60 + 30));
+    // All day: 0:00 to 24:00, and back to 9:00 to 10:00.
+    click_hit(&mut a, Hit::Check(FormCheck::AllDay));
+    assert_eq!((ev(&a).start, ev(&a).end), (0, DAY_MINUTES));
+    click_hit(&mut a, Hit::Check(FormCheck::AllDay));
+    assert_eq!((ev(&a).start, ev(&a).end), (540, 600));
+    click_hit(&mut a, Hit::Field(Field::StartTime(id)));
+    retype(&mut a, "13:00");
+    click_hit(&mut a, Hit::Field(Field::EndTime(id)));
+    retype(&mut a, "14:30");
     // Dates and multiday.
     click_hit(&mut a, Hit::Check(FormCheck::Multiday));
     assert!(ev(&a).is_multiday());
@@ -1001,9 +1135,44 @@ fn notifications_fire_once_and_obey_the_setting() {
 }
 
 #[test]
+fn a_restart_does_not_repeat_old_reminders() {
+    let mut store = Store::in_memory();
+    for (title, at) in [("Old", 12 * 60), ("Recent", 13 * 60 + 55)] {
+        let mut e = Event::new(today(), 12 * 60, 16 * 60);
+        e.title = title.into();
+        e.notify = true;
+        e.notify_at = at;
+        store.add_event(e);
+    }
+    // Started at 14:00: the 12:00 reminder was shown before the restart,
+    // the 13:55 one may have been missed.
+    let mut a = App::new(store, today(), 14 * 60, 1920, 1080);
+    a.handle(Input::Tick {
+        today: today(),
+        minute: 14 * 60,
+        ms: 1000,
+    });
+    let titles: Vec<String> = a.take_notifications().into_iter().map(|n| n.0).collect();
+    assert_eq!(titles, ["Recent"]);
+    // Later checks catch up on everything (e.g. after sleep).
+    let id = add(&mut a, today(), 15 * 60, 16 * 60, "Later");
+    a.store_mut().update_event(id, |e| {
+        e.notify = true;
+        e.notify_at = 14 * 60 + 5;
+    });
+    a.handle(Input::Tick {
+        today: today(),
+        minute: 14 * 60 + 40,
+        ms: 2000,
+    });
+    let titles: Vec<String> = a.take_notifications().into_iter().map(|n| n.0).collect();
+    assert_eq!(titles, ["Later"]);
+}
+
+#[test]
 fn notification_list_opens_the_event() {
     let mut a = app();
-    let id = add(&mut a, d(6, 20), 9 * 60, 10 * 60, "Later");
+    let id = add(&mut a, d(6, 17), 9 * 60, 10 * 60, "Later");
     add(&mut a, d(6, 1), 9 * 60, 10 * 60, "Past");
     button(&mut a, 0);
     assert_eq!(a.panel(), Some(Panel::Notifications));
@@ -1011,7 +1180,7 @@ fn notification_list_opens_the_event() {
     click_hit(&mut a, Hit::Row(0));
     assert_eq!(
         (a.view(), a.selected(), a.selected_event(), a.panel()),
-        (View::Day, d(6, 20), Some(id), None)
+        (View::Day, d(6, 17), Some(id), None)
     );
 }
 
@@ -1054,7 +1223,7 @@ fn hit_areas_stay_inside_their_panels() {
             );
         }
     };
-    for i in 0..3 {
+    for i in 0..4 {
         button(&mut a, i);
         check(&a);
     }
@@ -1064,15 +1233,14 @@ fn hit_areas_stay_inside_their_panels() {
     key(&mut a, Key::Escape);
     key(&mut a, Key::Escape);
     icon(&mut a, IconKind::Star);
-    let (x, y) = a.layout().mode_title_origin();
-    click(&mut a, x + 50.0, y - 30.0);
+    types_menu(&mut a);
     check(&a);
     icon(&mut a, IconKind::Refresh);
-    click(&mut a, x + 50.0, y - 30.0);
+    types_menu(&mut a);
     check(&a);
     button(&mut a, 0);
     check(&a);
-    icon(&mut a, IconKind::Home);
+    icon(&mut a, IconKind::Star);
     key(&mut a, Key::Enter);
     let b = box_of(&a, id);
     double_click(&mut a, b.rect.cx(), b.rect.cy());
@@ -1177,7 +1345,7 @@ fn renders_every_screen_at_many_sizes() {
         add(&mut a, today(), 60, 75, "Tiny");
         add(&mut a, today(), 60, 120, "Overlap");
         render_ok(&mut a);
-        for m in [IconKind::Star, IconKind::Refresh, IconKind::Home] {
+        for m in [IconKind::Star, IconKind::Refresh, IconKind::Star] {
             icon(&mut a, m);
             render_ok(&mut a);
             for i in 0..3 {
@@ -1210,4 +1378,80 @@ fn lanes_and_labels() {
     assert_eq!(snap_round(37.0, 15.0), 30);
     assert_eq!(snap_down(44.0, 15.0), 30);
     assert_eq!(snap_round(5000.0, 15.0), DAY_MINUTES);
+}
+
+#[test]
+fn long_habit_name_scrolls_like_a_ticker() {
+    let mut a = app();
+    icon(&mut a, IconKind::Refresh);
+    assert_eq!(a.title_scroll(), None, "a short name fits");
+    a.store_mut().habits[0].name = "Read twenty pages of a book every evening".into();
+    a.set_now_ms(100);
+    assert_eq!(a.title_scroll(), Some(0.0), "pauses at the start");
+    assert!(a.wants_frames());
+    a.set_now_ms(3000);
+    let off = a.title_scroll().unwrap();
+    assert!(off > 0.0, "{off}");
+    render_ok(&mut a);
+    // Ticker frames redraw only the title strip, and nothing while paused.
+    a.handle(Input::Frame { ms: 3000 });
+    let before = a.frame().0.to_vec();
+    let r = a.handle(Input::Frame { ms: 3100 });
+    assert!(!r.repaint && r.repaint_rect.is_some(), "{r:?}");
+    let band = a.title_band().expand(1.0);
+    let (px, w, _) = a.frame();
+    let changed: Vec<usize> = (0..px.len()).filter(|&i| px[i] != before[i]).collect();
+    assert!(!changed.is_empty(), "the title moved");
+    for i in changed {
+        let (x, y) = ((i % w) as f32, (i / w) as f32);
+        assert!(
+            band.contains(x, y),
+            "pixel {x},{y} outside the strip changed"
+        );
+    }
+    let mut b = app();
+    icon(&mut b, IconKind::Refresh);
+    b.store_mut().habits[0].name = a.store().habits[0].name.clone();
+    b.handle(Input::Frame { ms: 1300 });
+    b.frame();
+    let r = b.handle(Input::Frame { ms: 1310 });
+    assert_eq!(
+        (r.repaint, r.repaint_rect),
+        (false, None),
+        "paused: no redraw"
+    );
+    types_menu(&mut a);
+    assert_eq!(a.panel(), Some(Panel::HabitMenu));
+    render_ok(&mut a);
+    // Without animations it is cut instead, and no frames are asked for.
+    a.store_mut().settings.no_animations = true;
+    assert_eq!(a.title_scroll(), None);
+    assert!(!a.wants_frames());
+}
+
+#[test]
+fn holidays_are_in_the_day_view_from_the_start() {
+    let mut a = app();
+    let titles = |a: &App, day| -> Vec<String> {
+        a.store()
+            .events_on(day)
+            .iter()
+            .map(|e| e.title.clone())
+            .collect()
+    };
+    assert_eq!(titles(&a, d(7, 4)), ["Independence Day"]);
+    assert_eq!(
+        titles(&a, Date::new(2028, 7, 4).unwrap()),
+        ["Independence Day"]
+    );
+    // A later year gets its holidays when it is shown.
+    assert!(titles(&a, Date::new(2031, 7, 4).unwrap()).is_empty());
+    for _ in 0..4 {
+        key(&mut a, Key::PageDown);
+    }
+    assert_eq!(a.selected().year, 2031);
+    assert_eq!(
+        titles(&a, Date::new(2031, 7, 4).unwrap()),
+        ["Independence Day"]
+    );
 }

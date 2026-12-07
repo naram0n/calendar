@@ -17,26 +17,6 @@ const CHEVRON: [(f32, f32); 8] = [
 ];
 const CHEVRON_CENTER: (f32, f32) = (115.487, 345.715);
 
-const HOME: [(f32, f32); 17] = [
-    (1625.021, 353.032),
-    (1645.376, 333.2),
-    (1665.73, 353.032),
-    (1670.176, 357.365),
-    (1675.53, 362.581),
-    (1686.084, 372.865),
-    (1675.53, 372.865),
-    (1675.53, 404.349),
-    (1657.647, 404.349),
-    (1657.647, 385.229),
-    (1633.104, 385.229),
-    (1633.104, 404.349),
-    (1615.221, 404.349),
-    (1615.221, 372.865),
-    (1604.667, 372.865),
-    (1615.221, 362.581),
-    (1620.575, 357.365),
-];
-
 const STAR: [(f32, f32); 10] = [
     (1868.084, 317.636),
     (1882.171, 346.18),
@@ -133,10 +113,6 @@ pub fn chevron(path: &mut Path, cx: f32, cy: f32, scale: f32, dir: f32) {
     add_polygon(path, &CHEVRON, &map);
 }
 
-pub fn home(path: &mut Path, map: Map) {
-    add_polygon(path, &HOME, map);
-}
-
 pub fn star(path: &mut Path, map: Map) {
     add_polygon(path, &STAR, map);
 }
@@ -144,19 +120,6 @@ pub fn star(path: &mut Path, map: Map) {
 pub fn refresh(path: &mut Path, map: Map) {
     add_segs(path, &REFRESH_A, map);
     add_segs(path, &REFRESH_B, map);
-}
-
-/// A five-point star centered at (cx, cy) with outer radius `r`.
-pub fn small_star(path: &mut Path, cx: f32, cy: f32, r: f32) {
-    let inner = r * 0.45;
-    let pts: Vec<Pt> = (0..10)
-        .map(|i| {
-            let a = (-90.0 + 36.0 * i as f32).to_radians();
-            let rr = if i % 2 == 0 { r } else { inner };
-            pt(cx + rr * a.cos(), cy + rr * a.sin())
-        })
-        .collect();
-    path.polygon(&pts);
 }
 
 /// A check mark inside the square (x, y, size).

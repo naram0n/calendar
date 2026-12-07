@@ -6,7 +6,7 @@ use std::f32::consts::FRAC_PI_2;
 
 use super::{long_date, App, ColorTarget, Field, FormCheck, Hit, Panel, PICKER_COLORS};
 use crate::canvas::{Color, Rect};
-use crate::store::{Mark, Rule, SETTING_LABELS};
+use crate::store::{Mark, DAY_MINUTES, SETTING_LABELS};
 use crate::text::Align;
 use crate::theme::{Palette, Rgb, SLOT_NAMES};
 
@@ -20,6 +20,15 @@ pub enum Item {
         r: Rect,
         radius: f32,
         color: Color,
+    },
+    /// The big header title, scrolled like a ticker when too long.
+    Title {
+        s: String,
+        x: f32,
+        base: f32,
+        size: f32,
+        max_w: f32,
+        scroll: Option<f32>,
     },
     Text {
         s: String,
@@ -162,6 +171,14 @@ const THEME_LIST: ListGeom = ListGeom {
     pitch: 101.8,
     tail: 290.0,
 };
+/// Type rows of the event form ("No type" first).
+const FORM_TYPES: ListGeom = ListGeom {
+    first: 881.3,
+    pitch: 66.6,
+    tail: 80.0,
+};
+/// Top of the event form, in mockup units.
+const FORM_TOP: f32 = 576.993;
 
 impl App {
     fn pal(&self) -> Palette {
@@ -647,27 +664,35 @@ impl App {
         };
         let (start, count) = self.visible_rows(p.y0, &g, n);
         let last = g.first + (count as f32 - 1.0) * g.pitch;
-        let mut ui = Ui::new(p.r(0.0, 0.0, width, last + g.tail), Hit::PanelBody);
-        let title_row = p.r(20.0, 20.0, width - 20.0, 160.0);
+        // The menu shows the header's title (date or habit name) in the same
+        // place and size, so opening it moves nothing; the panel grows up
+        // to fit it, with some room above.
+        let (x, base) = l.date_origin();
+        let top = base - self.text.cap(l.date_size()) - l.d(70.0);
+        let mut rect = p.r(0.0, 0.0, width, last + g.tail);
+        rect.y0 = rect.y0.min(top);
+        let title_row = Rect::new(
+            rect.x0 + l.d(20.0),
+            rect.y0 + l.d(20.0),
+            rect.x1 - l.d(20.0),
+            p.y(160.0),
+        );
+        let mut ui = Ui::new(rect, Hit::PanelBody);
         self.hover_row(&mut ui, title_row, Hit::MenuTitle);
+        let chev = self.menu_chevron_rect().unwrap_or_default();
         ui.items.push(Item::Chevron {
-            cx: p.x(66.4),
-            cy: p.y(86.0),
+            cx: chev.cx(),
+            cy: chev.cy(),
             s: l.s,
             angle: FRAC_PI_2,
         });
-        let title = if habits {
-            "Habit chart"
-        } else {
-            "Special view"
-        };
-        ui.items.push(Item::Text {
-            s: title.into(),
-            x: p.x(138.2),
-            base: p.y(126.7),
-            size: l.d(122.7),
-            color: pal.text,
-            align: Align::Left,
+        ui.items.push(Item::Title {
+            s: self.title_text(),
+            x,
+            base,
+            size: l.date_size(),
+            max_w: self.title_max_w(),
+            scroll: self.title_scroll(),
         });
         ui.hits.push((title_row, Hit::MenuTitle));
         let size = l.d(71.0);
@@ -688,7 +713,7 @@ impl App {
                 ui.items.push(Item::Round {
                     r: row,
                     radius: l.d(14.0),
-                    color: pal.weekend,
+                    color: pal.stripe,
                 });
             }
             self.hover_row(&mut ui, row, Hit::Row(i));
@@ -784,9 +809,14 @@ impl App {
     fn ui_update_chart(&self) -> Ui {
         let l = &self.layout;
         let pal = self.pal();
-        let width = 1013.5;
-        let p = self.below_button(0, width);
-        let mut ui = Ui::new(p.r(0.0, 0.0, width, 608.2), Hit::PanelBody);
+        let (width, height) = (1013.5, 608.2);
+        // Centered in the window.
+        let p = P {
+            x0: (l.w - l.d(width)) / 2.0,
+            y0: (l.h - l.d(height)) / 2.0,
+            s: l.s,
+        };
+        let mut ui = Ui::new(p.r(0.0, 0.0, width, height), Hit::PanelBody);
         let close = p.r(860.0, 35.0, 950.0, 120.0);
         self.hover_row(&mut ui, close, Hit::ChartClose);
         ui.items.push(Item::Close {
@@ -816,23 +846,7 @@ impl App {
             return ui;
         };
         let habit = &self.store.habits[h];
-        let name = if self.store.habits.len() > 1 {
-            format!("{}  >", habit.name)
-        } else {
-            habit.name.clone()
-        };
-        let name = self.text.ellipsize(&name, size, p.d(760.0));
-        let nw = self.text.width(&name, size);
-        let name_r = Rect::new(
-            p.x(505.0) - nw / 2.0 - l.d(16.0),
-            p.y(50.0),
-            p.x(505.0) + nw / 2.0 + l.d(16.0),
-            p.y(125.0),
-        );
-        if self.store.habits.len() > 1 {
-            self.hover_row(&mut ui, name_r, Hit::ChartHabit);
-            ui.hits.push((name_r, Hit::ChartHabit));
-        }
+        let name = self.text.ellipsize(&habit.name, size, p.d(700.0));
         ui.items.push(Item::Text {
             s: name,
             x: p.x(505.0),
@@ -884,6 +898,14 @@ impl App {
         ui
     }
 
+    /// (first shown, shown, total) type rows of the event form, so the list
+    /// scrolls instead of running past the bottom of the window.
+    pub(super) fn form_type_rows(&self) -> (usize, usize, usize) {
+        let total = 1 + self.store.types.len();
+        let (start, count) = self.visible_rows(self.layout.y(FORM_TOP), &FORM_TYPES, total);
+        (start, count, total)
+    }
+
     fn ui_event_form(&self, id: u64) -> Ui {
         let l = &self.layout;
         let pal = self.pal();
@@ -892,16 +914,17 @@ impl App {
             .store
             .types
             .iter()
-            .filter(|t| t.rule.assignable())
             .map(|t| (t.id, t.name.clone(), t.color))
             .collect();
-        let last = 881.3 + kinds.len() as f32 * 66.6;
+        let (start, count, _) = self.form_type_rows();
+        let g = FORM_TYPES;
+        let last = g.first + (count as f32 - 1.0) * g.pitch;
         let p = P {
             x0: l.rx(2545.544),
-            y0: l.y(576.993),
+            y0: l.y(FORM_TOP),
             s: l.s,
         };
-        let mut ui = Ui::new(p.r(0.0, 0.0, width, last + 80.0), Hit::PanelBody);
+        let mut ui = Ui::new(p.r(0.0, 0.0, width, last + g.tail), Hit::PanelBody);
         let Some(e) = self.store.event(id) else {
             return ui;
         };
@@ -959,6 +982,9 @@ impl App {
             "00:00",
             false,
         );
+
+        let all_day = (e.start, e.end) == (0, DAY_MINUTES);
+        self.check_row(&mut ui, &p, "All day", 297.5, all_day, FormCheck::AllDay);
 
         // Dates and "Multiday".
         let multi = e.is_multiday();
@@ -1069,8 +1095,8 @@ impl App {
         let mut rows: Vec<(Option<u32>, String, Option<Rgb>)> =
             vec![(None, "No type".into(), None)];
         rows.extend(kinds.into_iter().map(|(k, n, c)| (Some(k), n, Some(c))));
-        for (k, (kind, name, color)) in rows.into_iter().enumerate() {
-            let b = 881.3 + k as f32 * 66.6;
+        for (k, (kind, name, color)) in rows.into_iter().skip(start).take(count).enumerate() {
+            let b = g.first + k as f32 * g.pitch;
             let row = p.r(30.0, b - 58.0, 1040.0, b + 10.0);
             self.hover_row(&mut ui, row, Hit::FormType(kind));
             ui.items.push(Item::Text {
@@ -1182,14 +1208,5 @@ impl App {
             false,
         );
         Some(ui)
-    }
-
-    /// Rule label shown in the special-view menu (computed types).
-    pub fn rule_hint(rule: Rule) -> Option<&'static str> {
-        match rule {
-            Rule::Weekends => Some("Saturdays and Sundays"),
-            Rule::FederalHolidays => Some("US federal holidays"),
-            Rule::User => None,
-        }
     }
 }

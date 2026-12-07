@@ -97,6 +97,11 @@ pub fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
     ch(16) | ch(8) | ch(0)
 }
 
+/// True when 25% darker would change no channel by more than 4 levels.
+fn front_is_black(c: Rgb) -> bool {
+    [16, 8, 0].iter().all(|s| (c >> s) & 0xFF < 0x14)
+}
+
 /// Relative luminance (0..=1), sRGB approximation.
 pub fn luminance(c: Rgb) -> f32 {
     let r = ((c >> 16) & 0xFF) as f32 / 255.0;
@@ -133,8 +138,11 @@ pub struct Palette {
     pub front: Color,
     pub middle: Color,
     pub back: Color,
-    /// Weekend cells, alternate timeline rows.
+    /// Weekend cells ("Shade weekends"): the front background 25% darker, or
+    /// 25% lighter when it is near black (AMOLED) and darker would not show.
     pub weekend: Color,
+    /// Alternate timeline rows, the active habit row.
+    pub stripe: Color,
     /// Clock, placeholders, "add new" buttons.
     pub muted: Color,
     pub hover: Color,
@@ -163,7 +171,12 @@ impl Palette {
             front: rgb(front),
             middle: rgb(c[SLOT_MIDDLE]),
             back: rgb(c[SLOT_BACK]),
-            weekend: rgb(mix(front, text, 0.15)),
+            weekend: rgb(if front_is_black(front) {
+                mix(front, 0xFFFFFF, 0.25)
+            } else {
+                mix(front, 0x000000, 0.25)
+            }),
+            stripe: rgb(mix(front, text, 0.15)),
             muted: rgb(mix(front, text, 0.15)),
             hover: with_alpha(text, 0x1C),
             past: with_alpha(c[SLOT_BACK], 0x4D),
@@ -191,10 +204,16 @@ mod tests {
     #[test]
     fn mockup_colors_come_out_of_development_gray() {
         let p = Palette::new(&default_themes()[0]);
-        assert_eq!(p.weekend & 0xFF_FFFF, 0x989898);
+        assert_eq!(p.stripe & 0xFF_FFFF, 0x989898);
+        // 25% darker than the B3B3B3 background.
+        assert_eq!(p.weekend & 0xFF_FFFF, 0x868686);
         assert_eq!(p.muted & 0xFF_FFFF, 0x989898);
         assert_eq!(p.front & 0xFF_FFFF, 0xB3B3B3);
         assert_eq!(p.past >> 24, 0x4D);
+        let t = default_themes();
+        // Light Mode: F7F8FA 25% darker. AMOLED Black: 25% lighter.
+        assert_eq!(Palette::new(&t[1]).weekend & 0xFF_FFFF, 0xB9BABC);
+        assert_eq!(Palette::new(&t[6]).weekend & 0xFF_FFFF, 0x404040);
     }
 
     #[test]

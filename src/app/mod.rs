@@ -24,6 +24,13 @@ pub use ui::{Item, Ui};
 const TOAST_MS: u64 = 2600;
 pub const PANEL_ANIM_MS: u64 = 160;
 pub const CARD_ANIM_MS: u64 = 260;
+/// Ticker of a title too long to fit: pause at the start, speed in design
+/// units per second, gap between the end and the next copy (x text size).
+const TICKER_PAUSE_MS: u64 = 1500;
+/// Reminders due this many minutes before a start still pop up.
+const STARTUP_CATCH_UP_MIN: u16 = 10;
+const TICKER_SPEED: f32 = 240.0;
+pub const TICKER_GAP: f32 = 0.6;
 /// Events shorter than this many minutes show as a small circle.
 pub const SHORT_EVENT: u16 = 30;
 /// Tilt of today's card, radians (mockup: about -5.8 degrees).
@@ -31,8 +38,9 @@ pub const CARD_ANGLE: f32 = -0.1012;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
+    /// The year with special-type colors, event dots and weekend shade
+    /// (star icon). The ">" before the date opens the types menu.
     Home,
-    Special,
     Habit,
 }
 
@@ -89,6 +97,7 @@ pub enum EventPart {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FormCheck {
+    AllDay,
     Multiday,
     NoLocation,
     Notify,
@@ -135,7 +144,6 @@ pub enum Hit {
     EditorSwatch(usize),
     ChartClose,
     ChartMark(Mark),
-    ChartHabit,
     Field(Field),
     Check(FormCheck),
     FormType(Option<u32>),
@@ -235,8 +243,15 @@ pub struct App {
     list_scroll: usize,
     card_ms: u64,
     fired: HashSet<(u64, Date)>,
+    /// False until the first notification check since start (or since
+    /// notifications were turned on); that check skips stale reminders.
+    notify_primed: bool,
     notices: Vec<(String, String)>,
     dirty: bool,
+    /// Area to redraw when only the title ticker moved, and the ticker
+    /// offset last drawn.
+    partial: Option<Rect>,
+    ticker_shown: Option<f32>,
 }
 
 /// Rounds minutes to the nearest `step`, clamped to the day.
@@ -304,7 +319,7 @@ impl App {
     /// `today` and `minute` are the local date and minutes after midnight.
     pub fn new(store: Store, today: Date, minute: u16, w: usize, h: usize) -> App {
         let font = Font::parse(crate::FONT_DATA).expect("bundled font is valid (tested)");
-        App {
+        let mut app = App {
             layout: Layout::new(w, h),
             canvas: Canvas::new(w, h),
             text: Text::new(font),
@@ -330,8 +345,27 @@ impl App {
             list_scroll: 0,
             card_ms: 0,
             fired: HashSet::new(),
+            notify_primed: false,
             notices: Vec::new(),
             dirty: true,
+            partial: None,
+            ticker_shown: None,
+        };
+        app.seed_holidays();
+        app
+    }
+
+    /// Adds the built-in holidays of this year, next year and the selected
+    /// year (each once), and saves if that changed anything.
+    fn seed_holidays(&mut self) {
+        let mut changed = false;
+        for y in [self.today.year, self.today.year + 1, self.selected.year] {
+            if (MIN_YEAR..=MAX_YEAR).contains(&y) {
+                changed |= self.store.seed_year(y);
+            }
+        }
+        if changed {
+            self.persist();
         }
     }
 
@@ -371,9 +405,6 @@ impl App {
     pub fn editing_field(&self) -> Option<Field> {
         self.edit.as_ref().map(|e| e.field)
     }
-    pub fn edit_text(&self) -> Option<&str> {
-        self.edit.as_ref().map(|e| e.buf.text.as_str())
-    }
     pub fn toast_text(&self) -> Option<&str> {
         self.toast.as_ref().map(|t| t.text.as_str())
     }
@@ -395,9 +426,14 @@ impl App {
         if self.store.settings.no_animations {
             return false;
         }
+        self.anim_running() || self.title_scroll().is_some()
+    }
+
+    /// A panel or card animation runs (these need whole frames).
+    fn anim_running(&self) -> bool {
         let panel_anim = self.panel.is_some() && self.now_ms < self.panel_ms + PANEL_ANIM_MS;
         let card_anim = self.now_ms < self.card_ms + CARD_ANIM_MS;
-        panel_anim || card_anim
+        !self.store.settings.no_animations && (panel_anim || card_anim)
     }
 
     /// Notifications due since the last call: (title, body).
@@ -425,9 +461,19 @@ impl App {
 
     /// Renders if needed and returns the frame (0x00RRGGBB, top-down rows).
     pub fn frame(&mut self) -> (&[u32], usize, usize) {
-        if (self.dirty || self.wants_frames()) && self.canvas.w > 0 && self.canvas.h > 0 {
-            self.render_frame();
-            self.dirty = false;
+        if self.canvas.w > 0 && self.canvas.h > 0 {
+            if self.dirty || self.anim_running() {
+                self.render_frame();
+                self.dirty = false;
+                self.partial = None;
+                self.ticker_shown = self.title_scroll();
+            } else if let Some(r) = self.partial.take() {
+                // Only the ticker moved: redraw its strip of the last frame.
+                self.canvas.set_limit(Some(r));
+                self.render_frame();
+                self.canvas.set_limit(None);
+                self.ticker_shown = self.title_scroll();
+            }
         }
         (&self.canvas.px, self.canvas.w, self.canvas.h)
     }
@@ -576,24 +622,73 @@ impl App {
 
     fn title_rect(&self) -> Rect {
         let l = &self.layout;
-        if self.view == View::Day || self.mode == Mode::Home {
-            let (x, _) = l.date_origin();
-            let w = self
-                .text
-                .width(&format_mdy_short(self.selected), l.date_size());
-            Rect::new(x - l.d(20.0), l.y(240.0), x + w + l.d(20.0), l.y(440.0))
+        let (x, _) = l.date_origin();
+        let w = self
+            .text
+            .width(&self.title_text(), l.date_size())
+            .min(self.title_max_w());
+        // In the year view the ">" before the title is part of it.
+        let x0 = match self.menu_chevron_rect() {
+            Some(c) => c.x0,
+            None => x - l.d(20.0),
+        };
+        Rect::new(x0, l.y(240.0), x + w + l.d(20.0), l.y(440.0))
+    }
+
+    /// The big header title: the date, or in the habit chart the name of
+    /// the habit that "Update chart" marks.
+    pub fn title_text(&self) -> String {
+        if self.view == View::Year && self.mode == Mode::Habit {
+            match self.active_habit().and_then(|h| self.store.habit_index(h)) {
+                Some(i) => self.store.habits[i].name.clone(),
+                None => "Habit chart".into(),
+            }
         } else {
-            let (x, _) = l.mode_title_origin();
-            let w = self.text.width(self.mode_title(), l.mode_title_size());
-            Rect::new(l.lx(120.0), l.y(290.0), x + w + l.d(20.0), l.y(420.0))
+            format_mdy_short(self.selected)
         }
     }
 
-    pub fn mode_title(&self) -> &'static str {
+    /// Widest the title may be; a longer one scrolls (or is cut with "...").
+    pub fn title_max_w(&self) -> f32 {
+        let l = &self.layout;
+        l.lx(1250.0) - l.date_origin().0
+    }
+
+    /// Strip the title is drawn in; a scrolling title is clipped to it.
+    pub fn title_band(&self) -> Rect {
+        let l = &self.layout;
+        let (x, base) = l.date_origin();
+        let size = l.date_size();
+        Rect::new(
+            x,
+            base - size * 1.2,
+            x + self.title_max_w(),
+            base + size * 0.4,
+        )
+    }
+
+    /// Ticker offset in px of a title too long to fit; None when it fits
+    /// or animations are off (then it is cut with "...").
+    pub fn title_scroll(&self) -> Option<f32> {
+        let l = &self.layout;
+        let size = l.date_size();
+        let w = self.text.width(&self.title_text(), size);
+        if w <= self.title_max_w() || self.store.settings.no_animations {
+            return None;
+        }
+        let speed = l.d(TICKER_SPEED) / 1000.0;
+        let run_ms = ((w + size * TICKER_GAP) / speed) as u64;
+        let t = self.now_ms % (TICKER_PAUSE_MS + run_ms.max(1));
+        // Whole pixels, so the glyph cache serves every frame.
+        Some((t.saturating_sub(TICKER_PAUSE_MS) as f32 * speed).round())
+    }
+
+    /// Header buttons shown: 0 Notifications / Update chart, 1 Themes,
+    /// 2 Settings, 3 Add/Edit (Home only, drawn leftmost).
+    pub fn buttons(&self) -> &'static [usize] {
         match self.mode {
-            Mode::Special => "Special view",
-            Mode::Habit => "Habit chart",
-            Mode::Home => "",
+            Mode::Home => &[0, 1, 2, 3],
+            Mode::Habit => &[0, 1, 2],
         }
     }
 
@@ -601,32 +696,46 @@ impl App {
         match i {
             0 => match self.mode {
                 Mode::Home => "Notifications",
-                Mode::Special => "Add/Edit",
                 Mode::Habit => "Update chart",
             },
             1 => "Themes",
-            _ => "Settings",
+            2 => "Settings",
+            _ => "Add/Edit",
         }
+    }
+
+    /// Area of the ">" before the title in the year view; the whole title
+    /// opens the types menu (Home) or the habit list (Habit chart).
+    pub fn menu_chevron_rect(&self) -> Option<Rect> {
+        if self.view != View::Year {
+            return None;
+        }
+        let l = &self.layout;
+        // Level with the middle of the digits, measured from the font.
+        let cx = l.date_chevron_x();
+        let (_, base) = l.date_origin();
+        let cy = base - self.text.cap(l.date_size()) / 2.0;
+        let s = l.d(110.0);
+        Some(Rect::xywh(cx - s / 2.0, cy - s / 2.0, s, s))
     }
 
     fn hit_header(&self, x: f32, y: f32) -> Option<Hit> {
         let l = &self.layout;
         for (icon, mode) in [
-            (IconKind::Home, Mode::Home),
-            (IconKind::Star, Mode::Special),
+            (IconKind::Star, Mode::Home),
             (IconKind::Refresh, Mode::Habit),
         ] {
             if l.icon_hit(icon).contains(x, y) {
                 return Some(Hit::Mode(mode));
             }
         }
-        for i in 0..3 {
+        for &i in self.buttons() {
             if l.button(i).contains(x, y) {
                 return Some(Hit::Button(i));
             }
         }
         if self.title_rect().contains(x, y) {
-            return Some(if self.view == View::Year && self.mode != Mode::Home {
+            return Some(if self.view == View::Year {
                 Hit::MenuTitle
             } else {
                 Hit::Title
@@ -693,8 +802,11 @@ impl App {
         };
         lines.push((self.text.ellipsize(&title, size, max_w), y));
         y += pitch;
-        lines.push((format!("Time : {}", self.time_label(e, b.seg)), y));
-        y += pitch;
+        let time = format!("Time : {}", self.time_label(e, b.seg));
+        for w in self.text.wrap(&time, size, r.w() - l.d(72.0)) {
+            lines.push((w, y));
+            y += pitch;
+        }
         if !e.location.is_empty() {
             for w in self
                 .text
@@ -871,6 +983,7 @@ impl App {
                 if today != self.today {
                     self.today = today;
                     self.card_ms = self.now_ms;
+                    self.seed_holidays();
                     r.repaint = true;
                 }
                 if minute != self.now_min {
@@ -888,7 +1001,14 @@ impl App {
             }
             Input::Frame { ms } => {
                 self.now_ms = self.now_ms.max(ms);
-                r.repaint = true;
+                if self.dirty || self.anim_running() {
+                    r.repaint = true;
+                } else if self.title_scroll() != self.ticker_shown {
+                    let b = self.title_band().expand(1.0);
+                    self.partial = Some(b);
+                    let px = |v: f32| v.round() as i32;
+                    r.repaint_rect = Some((px(b.x0), px(b.y0), px(b.x1), px(b.y1)));
+                }
             }
         }
         if r.repaint {
@@ -902,13 +1022,28 @@ impl App {
 
     fn check_notifications(&mut self) {
         if !self.store.settings.notifications {
+            self.notify_primed = false;
             return;
         }
+        // After a start, only reminders from the last few minutes still pop
+        // up; older ones were shown before the restart (or are stale). Later
+        // checks catch up on everything missed, e.g. during sleep.
+        let stale_before = if self.notify_primed {
+            0
+        } else {
+            self.now_min.saturating_sub(STARTUP_CATCH_UP_MIN)
+        };
+        self.notify_primed = true;
         let m = self.store.settings.military;
         let due: Vec<(u64, String, String)> = self
             .store
             .due_notifications(self.today, self.now_min)
             .into_iter()
+            .inspect(|e| {
+                if e.notify_at < stale_before {
+                    self.fired.insert((e.id, self.today));
+                }
+            })
             .map(|e| {
                 let title = if e.title.is_empty() {
                     "Event".to_string()
@@ -1203,7 +1338,6 @@ impl App {
             }
             (Panel::UpdateChart, Hit::ChartClose) => self.close_panel(),
             (Panel::UpdateChart, Hit::ChartMark(m)) => self.set_mark(Some(m), true),
-            (Panel::UpdateChart, Hit::ChartHabit) => self.cycle_habit(),
             (Panel::EventForm(id), Hit::Check(c)) => self.form_check(id, c),
             (Panel::EventForm(id), Hit::FormType(kind)) => {
                 self.store.update_event(id, |e| {
@@ -1220,6 +1354,16 @@ impl App {
 
     fn form_check(&mut self, id: u64, c: FormCheck) {
         match c {
+            // All day is 0:00 to 24:00; unticking gives 9:00 to 10:00.
+            FormCheck::AllDay => {
+                self.store.update_event(id, |e| {
+                    (e.start, e.end) = if (e.start, e.end) == (0, DAY_MINUTES) {
+                        (540, 600)
+                    } else {
+                        (0, DAY_MINUTES)
+                    };
+                });
+            }
             FormCheck::Multiday => {
                 self.store.update_event(id, |e| {
                     if e.is_multiday() {
@@ -1405,6 +1549,13 @@ impl App {
                         self.adjust_field(id, f, step);
                         return true;
                     }
+                    (Panel::EventForm(_), _) => {
+                        let (start, count, total) = self.form_type_rows();
+                        let next = (start as i64 + step).clamp(0, (total - count) as i64) as usize;
+                        let changed = next != start;
+                        self.list_scroll = next;
+                        return changed;
+                    }
                     (Panel::SpecialMenu | Panel::HabitMenu | Panel::Themes, _) => {
                         let len = match p {
                             Panel::SpecialMenu => self.store.types.len(),
@@ -1582,7 +1733,11 @@ impl App {
         if d != self.selected {
             self.card_ms = self.now_ms;
         }
+        let new_year = d.year != self.selected.year;
         self.selected = d;
+        if new_year {
+            self.seed_holidays();
+        }
     }
 
     fn step_year(&mut self, n: i32) {
@@ -1615,7 +1770,6 @@ impl App {
         match i {
             0 => match self.mode {
                 Mode::Home => self.toggle_panel(Panel::Notifications),
-                Mode::Special => self.special_add_edit(),
                 Mode::Habit => self.toggle_panel(Panel::UpdateChart),
             },
             1 => {
@@ -1625,7 +1779,8 @@ impl App {
                     self.open_panel(Panel::Themes);
                 }
             }
-            _ => self.toggle_panel(Panel::Settings),
+            2 => self.toggle_panel(Panel::Settings),
+            _ => self.special_add_edit(),
         }
     }
 
@@ -1756,19 +1911,6 @@ impl App {
         }
     }
 
-    fn cycle_habit(&mut self) {
-        let n = self.store.habits.len();
-        if n == 0 {
-            return;
-        }
-        let cur = self
-            .active_habit()
-            .and_then(|h| self.store.habit_index(h))
-            .unwrap_or(0);
-        self.store.settings.habit = self.store.habits[(cur + 1) % n].id;
-        self.persist();
-    }
-
     /// Sets the active habit's mark on the selected day. From the chart
     /// dialog, choosing the current mark again clears it.
     fn set_mark(&mut self, m: Option<Mark>, toggle: bool) {
@@ -1838,6 +1980,7 @@ impl App {
             self.panel_ms = self.now_ms;
             self.form_new = is_new;
             self.form_dirty = false;
+            self.list_scroll = 0;
         }
         self.picker = None;
         self.sel_event = Some(id);
@@ -1901,6 +2044,7 @@ impl App {
         }
         match self.store.reload() {
             Ok(()) => {
+                self.seed_holidays();
                 if self
                     .sel_event
                     .is_some_and(|id| self.store.event(id).is_none())

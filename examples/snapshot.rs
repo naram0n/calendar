@@ -114,11 +114,10 @@ fn sample_store() -> Store {
         (2, 18, 4, "Rent"),
         (3, 18, 4, "Rent"),
         (4, 15, 4, "Taxes"),
-        (6, 14, 7, "Spring cup"),
-        (6, 15, 7, "Spring cup"),
-        (5, 15, 6, "Pseudo day"),
+        (6, 14, 5, "Spring cup"),
+        (6, 15, 5, "Spring cup"),
+        (5, 15, 8, "Victoria Day"),
         (10, 31, 8, "Day of the Dead"),
-        (12, 31, 8, "New Year's Eve"),
     ] {
         ev(&mut s, d(m, dd), 0, 1440, title, |e| e.kind = Some(kind));
     }
@@ -182,25 +181,26 @@ fn main() {
     settle(&mut a);
     save(&mut a, &dir, "03_update_chart");
     key(&mut a, Key::Escape);
-    let t = a.layout().mode_title_origin();
-    click(&mut a, t.0 + 40.0, t.1 - 20.0, false);
+    let r = a.menu_chevron_rect().unwrap();
+    click(&mut a, r.cx(), r.cy(), false);
     settle(&mut a);
     save(&mut a, &dir, "04_habit_menu");
     key(&mut a, Key::Escape);
 
-    // 3. Special view with its menu (Artboard 4).
+    // 3. Home (special types, events, weekends) with the types menu (Artboard 4).
     icon(&mut a, IconKind::Star);
     settle(&mut a);
     a.handle(Input::MouseLeave);
     save(&mut a, &dir, "05_special_view");
-    click(&mut a, t.0 + 40.0, t.1 - 20.0, false);
+    let r2 = a.menu_chevron_rect().unwrap();
+    click(&mut a, r2.cx(), r2.cy(), false);
     settle(&mut a);
     a.handle(Input::MouseLeave);
     save(&mut a, &dir, "06_special_menu");
     key(&mut a, Key::Escape);
 
     // 4. Home with data, settings, themes, theme editor, color picker (Artboard 5).
-    icon(&mut a, IconKind::Home);
+    icon(&mut a, IconKind::Star);
     settle(&mut a);
     a.handle(Input::MouseLeave);
     save(&mut a, &dir, "07_home_with_data");
@@ -266,6 +266,7 @@ fn main() {
         (3, "18_dark"),
         (4, "19_vampire"),
         (9, "20_gameboy"),
+        (7, "24_amoled"),
     ] {
         let mut s = sample_store();
         s.settings.theme = id;

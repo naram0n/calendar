@@ -1,7 +1,9 @@
 Optician Sans
 Copyright (c) 2018 ANTI Hamar and Fábio Duarte Martins
 (https://optician-sans.com, https://github.com/anewtypeofinterference/Optician-Sans).
-The font file in this folder is unmodified.
+The file font.bin in this folder is Optician Sans Regular converted from
+OpenType/CFF to a plain table of glyph outlines; the glyph shapes, widths
+and character map are unchanged.
 
 This Font Software is licensed under the SIL Open Font License, Version 1.1.
 This license is copied below, and is also available with a FAQ at:

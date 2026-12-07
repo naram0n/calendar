@@ -94,6 +94,9 @@ pub struct Canvas {
     pub h: usize,
     pub px: Vec<u32>,
     clip: IClip,
+    /// Outer bound of all drawing (the whole canvas unless a partial redraw
+    /// set a smaller one); clips never reach outside it.
+    limit: IClip,
     ras: Rasterizer,
     mask: Vec<u8>,
 }
@@ -105,6 +108,12 @@ impl Canvas {
             h: 0,
             px: Vec::new(),
             clip: IClip {
+                x0: 0,
+                y0: 0,
+                x1: 0,
+                y1: 0,
+            },
+            limit: IClip {
                 x0: 0,
                 y0: 0,
                 x1: 0,
@@ -125,30 +134,50 @@ impl Canvas {
         self.h = h;
         self.px.clear();
         self.px.resize(w * h, 0);
-        self.reset_clip();
+        self.set_limit(None);
     }
 
-    pub fn reset_clip(&mut self) {
-        self.clip = IClip {
+    /// Bounds all drawing to `r` (None: the whole canvas), for redrawing
+    /// one area of the last frame.
+    pub fn set_limit(&mut self, r: Option<Rect>) {
+        self.limit = IClip {
             x0: 0,
             y0: 0,
             x1: self.w as i32,
             y1: self.h as i32,
         };
+        if let Some(r) = r {
+            self.set_clip(r);
+            self.limit = self.clip;
+        }
+        self.reset_clip();
+    }
+
+    /// Bottom edge of the drawing bound (see `set_limit`).
+    pub fn limit_bottom(&self) -> f32 {
+        self.limit.y1 as f32
+    }
+
+    pub fn reset_clip(&mut self) {
+        self.clip = self.limit;
     }
 
     /// Restricts drawing to `r` (rounded to whole pixels) inside the canvas.
     pub fn set_clip(&mut self, r: Rect) {
-        let x0 = (r.x0.round() as i32).clamp(0, self.w as i32);
-        let y0 = (r.y0.round() as i32).clamp(0, self.h as i32);
-        let x1 = (r.x1.round() as i32).clamp(x0, self.w as i32);
-        let y1 = (r.y1.round() as i32).clamp(y0, self.h as i32);
+        let m = self.limit;
+        let x0 = (r.x0.round() as i32).clamp(m.x0, m.x1);
+        let y0 = (r.y0.round() as i32).clamp(m.y0, m.y1);
+        let x1 = (r.x1.round() as i32).clamp(x0, m.x1);
+        let y1 = (r.y1.round() as i32).clamp(y0, m.y1);
         self.clip = IClip { x0, y0, x1, y1 };
     }
 
     pub fn clear(&mut self, color: Color) {
         let c = color & 0x00FF_FFFF;
-        self.px.fill(c);
+        let m = self.limit;
+        for y in m.y0 as usize..m.y1 as usize {
+            self.px[y * self.w + m.x0 as usize..y * self.w + m.x1 as usize].fill(c);
+        }
     }
 
     /// Fills a rectangle whose edges are rounded to whole pixels (crisp).

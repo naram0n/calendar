@@ -10,31 +10,8 @@ pub const MAX_YEAR: i32 = 9999;
 pub const MONTH_SHORT: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
-pub const MONTH_LONG: [&str; 12] = [
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
-];
 /// Weekday labels, Monday first.
 pub const WEEKDAY_SHORT: [&str; 7] = ["M", "Tu", "W", "Th", "F", "Sa", "Su"];
-pub const WEEKDAY_LONG: [&str; 7] = [
-    "Monday",
-    "Tuesday",
-    "Wednesday",
-    "Thursday",
-    "Friday",
-    "Saturday",
-    "Sunday",
-];
 
 pub fn is_leap_year(year: i32) -> bool {
     (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
@@ -184,22 +161,6 @@ impl Date {
             return None;
         }
         Date::new(y, m, d)
-    }
-
-    /// "Friday 1 January 2027"
-    pub fn long_label(self) -> String {
-        format!(
-            "{} {} {} {}",
-            WEEKDAY_LONG[self.weekday()],
-            self.day,
-            MONTH_LONG[(self.month - 1) as usize],
-            self.year
-        )
-    }
-
-    /// "1 Jan"
-    pub fn short_label(self) -> String {
-        format!("{} {}", self.day, MONTH_SHORT[(self.month - 1) as usize])
     }
 }
 

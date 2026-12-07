@@ -22,5 +22,6 @@ pub mod theme;
 #[cfg(any(windows, feature = "win32-check"))]
 pub mod win32;
 
-/// The Optician Sans font (SIL Open Font License 1.1), used for all text.
-pub static FONT_DATA: &[u8] = include_bytes!("../assets/OpticianSans-Regular.otf");
+/// The Optician Sans font (SIL Open Font License 1.1), used for all text,
+/// as a ready-made outline table (see `font`).
+pub static FONT_DATA: &[u8] = include_bytes!("../assets/font.bin");

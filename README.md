@@ -2,7 +2,7 @@
 
 A free, open-source calendar for Windows (x64 and x86). It has two views only:
 
-- **Year view**: all days of the year on one screen, in a 31 × 12 grid. Each square is one day. The year view has three modes: **Home**, **Special view** and **Habit chart**.
+- **Year view**: all days of the year on one screen, in a 31 × 12 grid. Each square is one day. The year view has two modes: **Home** and **Habit chart**.
 - **Day view**: a 24-hour timeline for one day, with events.
 
 The app is written in Rust. It uses **no external crates**: only the Rust standard library and the Win32 API. All text uses the [Optician Sans](https://optician-sans.com) font, which is built into the program.
@@ -24,10 +24,9 @@ Get `yearview-windows-x64.exe` (or `-x86.exe` for 32-bit Windows) from the **Rel
 | Select a day | Click the square | ← / → one day · ↑ / ↓ one month |
 | Next or previous day | Mouse wheel (down = next day) | |
 | Next or previous year | | Page Down / Page Up |
-| Open the day view | Double-click the square · click the date | Enter |
-| Go to today | Home icon (click it again in Home mode) | Home |
-| Home mode | Home icon | |
-| Special view | Star icon | |
+| Open the day view | Double-click the square | Enter |
+| Go to today | Star icon (click it again in Home mode) | Home |
+| Home mode | Star icon | |
 | Habit chart | Refresh icon | |
 | Change the colors | **Themes** | |
 | Options | **Settings** | |
@@ -38,15 +37,13 @@ The selected day shows as a tilted card. Days before today have a dark shade.
 
 ### Home mode
 
-The date shows the selected day. Under it is the time (or the day counter, for example `167/365`). A dot shows each event (up to three). **Notifications** lists the next events; click one to open it.
+The date shows the selected day. Under it is the time (or the day counter, for example `167/365`). **Notifications** lists the next events; click one to open it.
 
-### Special view
-
-Each day gets the color of its special type. The list order is the priority: when two types apply to one day, the higher one shows.
+Each day also gets the color of its special type, and an event with no type adds its own color. When several colors apply to one day, the cell splits into horizontal bands: types in list order, then events with no type.
 
 | Action | How |
 | --- | --- |
-| Open or close the type list | Click **Special view** (the title with **>**) |
+| Open or close the type list | Click the date (or the **>** before it) |
 | Show or hide a type | Check box |
 | Change the color | Click the color square, then pick a color or type a hex value (`#B88C8C`) |
 | Rename | Double-click the name |
@@ -55,7 +52,13 @@ Each day gets the color of its special type. The list order is the priority: whe
 | Add a type | **Add new type** |
 | Give a day a type | **Add/Edit**: makes an all-day event on the selected day (or opens the one that is there), then pick the type |
 
-**Weekends** and **Federal Holiday** (US federal holidays) are automatic. You can also give an event the Federal Holiday type.
+Holidays are built in as all-day events, so they also show in the day view:
+
+- **Federal Holiday**: US federal holidays.
+- **World Holidays**: Valentine's Day, International Women's Day, St. Patrick's Day, April Fools' Day, Good Friday, Easter Sunday, Earth Day, International Workers' Day, Mother's Day, Father's Day, Halloween, Christmas Eve, Boxing Day and New Year's Eve.
+- **Pseudo-holidays**: a few fun days (National Pizza Day, Pi Day, Star Wars Day, National Best Friends Day, National Girlfriend Day, National Boyfriend Day).
+
+The app adds them once for each year you look at. Delete one (red **×** in the day view) and it is gone from every year and does not come back. Delete or uncheck a whole type to remove or hide its list. Weekends are not a type: the **Shade weekends** setting shades them. Files from older versions lose their Weekends type on load.
 
 ### Habit chart
 
@@ -65,8 +68,8 @@ Each day shows the mark of each visible habit: **Yes** fills the square, **Sorta
 | --- | --- |
 | Mark the selected day | **Update chart** · double-click the day · Enter, then **Yes**, **No** or **Sorta** (click the mark again to clear it) |
 | Mark with keys | Y, N, S · Delete clears |
-| Pick the habit to mark | Click its row in the habit list · click the habit name in **Update chart** |
-| Open the habit list | Click **Habit chart** |
+| Pick the habit to mark | Click its row in the habit list |
+| Open the habit list | Click the habit name (the title with **>**). A name too long to fit scrolls like a ticker |
 
 The habit list works like the special type list (show, color, rename, order, delete, add).
 
@@ -91,6 +94,7 @@ Events at the same time show side by side. Events shorter than 30 minutes show a
 | Field | Input |
 | --- | --- |
 | Title | Text |
+| All day | Check box: 0:00 to 24:00 (unchecking gives 9:00 to 10:00) |
 | Start and end time | `9:30`, `930`, `21:15`, `9pm`, `9:30 AM` · mouse wheel: 15-minute steps |
 | Dates | `6/16/27`, `6/16/2027`, `2027-06-16` · mouse wheel: one day |
 | Multiday | Check box: the event continues on the next days |
@@ -106,7 +110,7 @@ Enter saves a field. Esc cancels the field, then closes the form. A new event th
 | --- | --- |
 | Time > Day counter | Shows the day of the year (`167/365`) in place of the time |
 | Military time | 24-hour clock (`13:00`) |
-| Shade weekends | Darker weekend squares in Home mode |
+| Shade weekends | Weekend squares in Home 25% darker than the front background (25% lighter when it is black, as in AMOLED Black) |
 | Close to tray | The close button hides the window in the notification area. Double-click the tray icon to open it; right-click it for **Exit** |
 | Remove animations | No drop-down and card animations |
 | Notifications | Windows notifications at the notification time of each event |
@@ -140,16 +144,16 @@ set habit 1
 theme 1 #000000 #000000 #000000 #B3B3B3 #949494 #5B5B5B Development Gray
 type 1 federal 1 #B88C8C Federal Holiday
 type 2 user 1 #6590A6 Birthdays
-type 3 weekends 1 #989898 Weekends
-habit 1 1 #B88C8C Habit
+habit 1 1 #B88C8C Habit 1
 mark 1 2027-06-15 y
 event id=1 start=2027-06-16 end=2027-06-16 from=540 to=600 notify=1 at=530 color=- kind=2 loc=Room\s4 title=Team\splanning
 ```
 
 - `theme`: id, then month label, text, grid, front, middle and back colors, then the name.
-- `type`: id, rule (`user`, `weekends` or `federal`), visible (1/0), color, name.
+- `type`: id, rule (`user`, or the built-in list it gets: `federal`, `world` or `pseudo`), visible (1/0), color, name.
+- `seeded`: years whose built-in holidays were added. `skip`: a built-in holiday the user deleted (never added again).
 - `habit`: id, visible, color, name. `mark`: habit id, date, `y` (yes), `n` (no) or `s` (sorta).
-- `event`: `from` and `to` are minutes after midnight (540 = 09:00). `at` is the notification time. `color` is `-` when the event uses its type color. In `loc` and `title`, `\s` is a space and `\\` is a backslash.
+- `event`: `from` and `to` are minutes after midnight (540 = 09:00). `at` is the notification time. `color` is `-` when the event uses its type color. `hol` (optional) names the built-in holiday the event is. In `loc`, `title` and `hol`, `\s` is a space and `\\` is a backslash.
 
 Version 1 files (`yearview 1`) still load.
 
@@ -191,8 +195,8 @@ cargo run --release --example snapshot -- out
 | File | Job |
 | --- | --- |
 | `src/date.rs` | Gregorian calendar math (years 1 to 9999), date and time input |
-| `src/holidays.rs` | US federal holidays |
-| `src/font.rs` | Reads the OpenType/CFF font (cmap, hmtx, Type 2 charstrings) |
+| `src/holidays.rs` | Built-in holidays: US federal, world (with Easter) and pseudo-holidays |
+| `src/font.rs` | Reads the bundled font: a table of glyph outlines (`assets/font.bin`) |
 | `src/raster.rs` | Anti-aliased polygon rasterizer, paths, strokes |
 | `src/canvas.rs` | 32-bit pixel buffer with clipping and alpha blending |
 | `src/text.rs` | Text layout, wrapping, rotated text and a glyph bitmap cache |
